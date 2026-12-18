@@ -1,0 +1,20 @@
+# @flg1217/dsh-code-mcp bundle patch
+- insert:
+    - id: code-mcp
+      name: '@flg1217/dsh-code-mcp'
+      config:
+        enabled: true
+        autoStart: true
+        host: 127.0.0.1
+        port: 8932
+        pythonPath: ''
+        stateDir: ''
+        subagentProvider: ''
+        subagentModel: ''
+        subagentReasoningEffort: ''
+        remoteLanEnabled: false
+        remotePort: 8942
+        remoteTunnelMode: off
+        remoteTunnelToken: ''
+        cloudflaredPath: ''
+        keys: []

@@ -1,0 +1,82 @@
+/** Standalone smoke test for the built service manager (no DSH required). */
+import assert from 'node:assert/strict'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { CodeMcpServiceManager } from '../lib/service-manager.js'
+
+const temp = mkdtempSync(join(tmpdir(), 'dsh-code-mcp-smoke-'))
+const stateDir = join(temp, 'state')
+const dirA = join(temp, 'proj-a')
+const dirB = join(temp, 'proj-b')
+for (const dir of [stateDir, dirA, dirB]) mkdirSync(dir, { recursive: true })
+writeFileSync(join(dirA, 'hello.txt'), 'hello-a')
+writeFileSync(join(dirB, 'other.txt'), 'hello-b')
+
+const config = {
+  enabled: true,
+  autoStart: true,
+  host: '127.0.0.1',
+  port: 18949,
+  publicBase: '',
+  pythonPath: '',
+  stateDir,
+  baseRoot: dirA,
+  subagentProvider: '',
+  subagentModel: '',
+  subagentReasoningEffort: '',
+  keys: [
+    { id: 'k1', name: 'only-a', token: 'smoke-token-a', hint: 'en-a', paths: [dirA] },
+    { id: 'k2', name: 'a-b', token: 'smoke-token-ab', hint: 'n-ab', paths: [dirA, dirB] },
+  ],
+}
+
+const fakeCtx = {
+  logger: { warn: (...args) => console.warn('[warn]', ...args) },
+  get: () => undefined,
+}
+
+const manager = new CodeMcpServiceManager(fakeCtx, () => config)
+try {
+  await manager.sync()
+  let status = await manager.refreshStatus()
+  assert.equal(status.running, true, 'runtime should be running')
+  assert.equal(status.server.healthy, true, 'server health')
+  assert.equal(status.runner.online, true, 'runner online')
+  assert.equal(status.endpoint, 'http://127.0.0.1:18949/mcp')
+
+  const call = async (token, name, args = {}) => {
+    const res = await fetch(status.endpoint, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+    })
+    assert.equal(res.status, 200)
+    const json = await res.json()
+    return { isError: json.result.isError === true, text: json.result.content[0].text }
+  }
+
+  let result = await call('smoke-token-a', 'list_roots')
+  assert.equal(result.isError, false, result.text)
+  assert.deepEqual(JSON.parse(result.text).roots.map(item => item.name), ['proj-a'])
+  result = await call('smoke-token-a', 'read_file', { path: 'hello.txt' })
+  assert.equal(result.isError, false, result.text)
+  assert.match(result.text, /hello-a/)
+  result = await call('smoke-token-a', 'read_file', { path: 'other.txt', root: 'proj-b' })
+  assert.equal(result.isError, true, 'key1 must not read proj-b')
+  result = await call('smoke-token-ab', 'read_file', { path: 'other.txt', root: 'proj-b' })
+  assert.equal(result.isError, false, result.text)
+  assert.match(result.text, /hello-b/)
+
+  await manager.action('restart')
+  status = await manager.refreshStatus()
+  assert.equal(status.running, true, JSON.stringify({ error: status.error, logs: status.logs }, null, 2))
+  assert.equal(status.server.healthy, true)
+  await manager.action('stop')
+  status = await manager.refreshStatus()
+  assert.equal(status.running, false)
+  console.log('service-manager smoke test passed')
+} finally {
+  await manager.dispose()
+  rmSync(temp, { recursive: true, force: true })
+}
