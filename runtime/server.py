@@ -1261,8 +1261,9 @@ TOOLS = [
     {
         "name": "send_message",
         "description": (
-            "向运行中或排队中的 DSH 子代理追加下一条指示。返回 queued 和预留的下一轮 run_id；"
-            "当前轮结束后按原会话顺序恢复。代理空闲时请用 followup_task。"
+            "向运行中的 DSH 子代理实时插入一条指令（steer）：消息进入当前轮的下一个 step 边界，"
+            "由模型在当前会话中直接处理，不会等当前轮结束后另起一轮；返回的 run_id 为当前运行轮次。"
+            "代理当前没有运行中的轮次时请用 followup_task。"
         ),
         "inputSchema": {
             "type": "object",
@@ -1278,7 +1279,8 @@ TOOLS = [
     {
         "name": "followup_task",
         "description": (
-            "在空闲时恢复指定子代理的原 DSH 会话并创建新一轮；忙时进入同一有序消息队列。"
+            "在空闲时恢复指定子代理的原 DSH 会话并创建新一轮；忙时进入同一有序消息队列，等待当前轮"
+            "（包括通过 send_message 实时插入的指令）结束后执行。"
             "不能扩大原权限，也没有可恢复会话时会明确失败，不会偷偷新建会话。"
         ),
         "inputSchema": {
@@ -1440,7 +1442,8 @@ def mcp_dispatch(handler: BaseHTTPRequestHandler, req: dict, caller_id: str = ""
                 "npm 与浏览器相关操作走 run_npm / screenshot_page（需要宿主机执行器）。"
                 "收到 queued 或 running 时，用 get_host_task 查询原任务。"
                 "需要并发独立工作或继续同一 DSH 子代理会话时，用 spawn_agent / list_agents / wait_agent / "
-                "send_message / followup_task / interrupt_agent；不要把一个工具调用当成阻塞宿主机的队列。"
+                "send_message / followup_task / interrupt_agent；send_message 用于向运行中的子代理实时插入指令，"
+                "followup_task 用于空闲续聊或排队下一轮。不要把一个工具调用当成阻塞宿主机的队列。"
                 "可用 list_roots 查看多个工作树；工作区工具可传 root 别名切换根目录，默认是主工作树。"
             ),
         }}

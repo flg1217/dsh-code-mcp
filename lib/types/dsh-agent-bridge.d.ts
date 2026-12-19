@@ -59,7 +59,8 @@ export declare class DshAgentBridge {
     private resolveRoot;
     private modelSelectionOf;
     private spawnAgent;
-    private enqueueMessage;
+    private steerAgent;
+    private enqueueFollowup;
     private interruptAgent;
     private liveSessionOf;
     private ensureLiveAgent;
