@@ -15,7 +15,8 @@ rmSync(outDir, { recursive: true, force: true })
 mkdirSync(outDir, { recursive: true })
 
 console.log('build: tsc (src/*.ts → lib/)')
-execFileSync('npx', ['tsc', '-p', join(pkg, 'tsconfig.json')], { stdio: 'inherit', shell: true })
+execFileSync(process.execPath, [join(pkg, 'node_modules', 'typescript', 'bin', 'tsc'),
+  '-p', join(pkg, 'tsconfig.json')], { stdio: 'inherit' })
 
 console.log('build: copy client bundle (src/client/index.js → lib/client.js)')
 copyFileSync(join(srcDir, 'client', 'index.js'), join(outDir, 'client.js'))

@@ -7,7 +7,7 @@
  */
 
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, readdirSync, renameSync, writeFileSync } from 'node:fs'
+import { appendFileSync, existsSync, mkdirSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { get as httpGet } from 'node:http'
 import { createServer } from 'node:net'
 import { homedir } from 'node:os'
@@ -276,11 +276,19 @@ export class CodeMcpServiceManager {
         allowWorktrees: key.allowWorktrees,
       }))
     const bridgeInfo = this.bridge === undefined ? undefined : await this.bridge.ensureStarted()
+    let commandConfigStamp = ''
+    try {
+      const stat = statSync(config.commandConfigPath)
+      commandConfigStamp = `${stat.mtimeMs}:${stat.size}`
+    } catch { /* missing commands file means an empty registry */ }
     return {
       version: 1,
       host: config.host,
       port: config.port,
+      publicBase: config.publicBase,
       stateDir: config.stateDir,
+      commandConfigPath: config.commandConfigPath,
+      commandConfigStamp,
       callbackPort,
       baseRoot,
       roots,

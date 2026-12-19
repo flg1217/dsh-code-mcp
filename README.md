@@ -30,6 +30,50 @@
 
 同一 `web` profile 已安装并启用 `@wenbin_wb/dsh-bridge`（`2.17.13`），用于远程访问 DSH 本身（手机 / 公网控制台、IM 机器人等）；本插件只把 code-mcp 的 `/mcp` 端点按同样的局域网反代 + Cloudflare 隧道思路暴露出去。两者相互独立，可在 插件 → DSH Bridge / Code MCP 中分别配置。
 
+## 通用扩展命令
+
+核心代码只提供通用的 `list_commands` / `run_command`，不包含任何项目专用命令。项目专用的发布、Toy、后台反馈等操作放在独立的 `commands.json` 扩展配置中：
+
+- 设置页「扩展命令配置（可选）」填写 JSON 文件路径；留空默认读取 `<状态目录>/commands.json`（默认 `~/.dsh/code-mcp/commands.json`）。
+- 服务端和宿主机执行器读取同一份文件，MCP 端只暴露命令 ID、说明和参数，不暴露本机程序路径。
+- 命令使用固定的 `program + args` 数组执行，不经过 shell；参数类型、必填、枚举、正则和上下界由服务端与执行器双重校验。
+- `cwd` 和相对 `program` 必须落在当前授权 root 内。命令可以固定 `root` 别名；否则使用调用方 key 允许的默认 root。
+- 长命令会返回 `queued` / `running`，用 `get_host_task` 查询结果。需要串行的命令可设置 `maxConcurrency: 1`。
+- 修改 `commands.json` 后，在设置页点一次「重启服务」让两个 Python 进程重新加载注册表。
+
+最小示例见 [`examples/commands.example.json`](examples/commands.example.json)。常用的文件、命令、git、npm、Docker、截图和 DSH 子代理能力仍由核心工具提供，不需要写进扩展命令。
+
+命令配置结构：
+
+```json
+{
+  "commands": [
+    {
+      "id": "publish_toy",
+      "title": "发布 Toy link-only 预览",
+      "description": "项目专用命令，脚本放在项目仓库里",
+      "root": "AgentSLG",
+      "timeoutSeconds": 900,
+      "maxConcurrency": 1,
+      "parameters": {
+        "channel": {"type": "string", "required": true, "enum": ["link-only"]}
+      },
+      "steps": [
+        {
+          "name": "publish",
+          "program": "${python}",
+          "args": ["tools/project/publish_toy.py", "--channel", "${channel}"],
+          "cwd": ".",
+          "timeoutSeconds": 900
+        }
+      ]
+    }
+  ]
+}
+```
+
+命令行里的 `${参数名}` 会替换为已校验的参数；内置 `${python}` 是该插件的 Python 解释器，`${root}` 是当前授权根目录。缺少可选参数时，包含该占位符的整个 argv 项会被省略，对应的 env 变量也会省略。不要在参数中写 `&&`、管道或 PowerShell 片段来指望 shell 解析——它们会作为普通字符串传给程序。
+
 ## 数据与接口
 
 - 运行时配置：`<stateDir>/code-mcp-config.json`（含监听地址、key 权限表、私有 DSH 桥地址与 token）。

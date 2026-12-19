@@ -9,6 +9,7 @@
         port: 8932
         pythonPath: ''
         stateDir: ''
+        commandConfigPath: ''
         subagentProvider: ''
         subagentModel: ''
         subagentReasoningEffort: ''

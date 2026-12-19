@@ -93,12 +93,32 @@ def main() -> int:
     (root_c / "other.txt").write_text("other-c", encoding="utf-8")
     (root_a_wt / "hello-wt.txt").write_text("hello-wt", encoding="utf-8")
 
+    commands_path = state / "commands.json"
+    commands_path.write_text(json.dumps({
+        "commands": [{
+            "id": "echo",
+            "title": "Echo",
+            "description": "test command",
+            "timeoutSeconds": 30,
+            "parameters": {
+                "text": {"type": "string", "required": True, "pattern": "^[A-Za-z0-9 _.-]{1,40}$"},
+            },
+            "steps": [{
+                "name": "echo",
+                "program": sys.executable,
+                "args": ["-c", "import sys; print(sys.argv[1])", "${text}"],
+                "cwd": ".",
+            }],
+        }],
+    }), encoding="utf-8")
+
     port = free_port()
     config = {
         "host": "127.0.0.1",
         "port": port,
         "callbackPort": free_port(),
         "stateDir": str(state),
+        "commandConfigPath": str(commands_path),
         "baseRoot": str(root_a),
         "keys": [
             {"id": "k1", "name": "only-a", "token": "key-a-token", "paths": [str(root_a)]},
@@ -151,6 +171,19 @@ def main() -> int:
         assert [r["name"] for r in roots_a["roots"]] == ["project-a", "project-a_wt"], roots_a
         err, text = call_tool(base, "key-a-token", "read_file", {"path": "hello-wt.txt", "root": "project-a_wt"})
         assert not err and "hello-wt" in text, (err, text)
+
+        err, text = call_tool(base, "key-a-token", "list_commands")
+        assert not err, text
+        listed = json.loads(text)
+        assert [item["id"] for item in listed["commands"]] == ["echo"], listed
+        err, text = call_tool(base, "key-a-token", "run_command", {
+            "command_id": "echo", "params": {"text": "hello extension"},
+        })
+        assert not err and "hello extension" in text, (err, text)
+        err, text = call_tool(base, "key-a-token", "run_command", {
+            "command_id": "echo", "params": {"text": "bad;rm"},
+        })
+        assert err and "pattern" in text, (err, text)
 
         status, _ = request("POST", f"{base}/mcp", {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}, "bad-token")
         assert status == 401, status

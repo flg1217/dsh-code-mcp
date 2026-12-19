@@ -30,6 +30,7 @@ function fakeConfig(overrides: Record<string, unknown> = {}): Config {
     publicBase: '',
     pythonPath: '',
     stateDir: '',
+    commandConfigPath: '',
     baseRoot: '',
     subagentProvider: '',
     subagentModel: '',
@@ -52,6 +53,13 @@ describe('config helpers', () => {
     expect(expandPath('')).toBe('')
     expect(expandPath('~').length).toBeGreaterThan(1)
     expect(expandPath(first)).toBe(first)
+  })
+
+  it('resolves command config from stateDir by default and supports relative paths', () => {
+    const withDefault = readConfig(fakeConfig({ stateDir: temp }))
+    expect(withDefault.commandConfigPath).toBe(join(temp, 'commands.json'))
+    const custom = readConfig(fakeConfig({ stateDir: temp, commandConfigPath: 'extensions/commands.json' }))
+    expect(custom.commandConfigPath).toBe(join(temp, 'extensions', 'commands.json'))
   })
 
   it('keeps unique root aliases when basenames collide', () => {

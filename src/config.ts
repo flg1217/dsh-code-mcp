@@ -33,6 +33,7 @@ export interface ConfigInput {
   publicBase?: string
   pythonPath?: string
   stateDir?: string
+  commandConfigPath?: string
   baseRoot?: string
   subagentProvider?: string
   subagentModel?: string
@@ -53,6 +54,7 @@ export interface Config {
   publicBase: Volatile<string>
   pythonPath: Volatile<string>
   stateDir: Volatile<string>
+  commandConfigPath: Volatile<string>
   baseRoot: Volatile<string>
   subagentProvider: Volatile<string>
   subagentModel: Volatile<string>
@@ -73,6 +75,7 @@ export const Config: z<ConfigInput, Config> = z.object({
   publicBase: z.string().default('').description('对外公开地址（可选，例如反向代理 / 隧道地址）').volatile(),
   pythonPath: z.string().default('').description('Python 可执行文件路径（留空自动探测 Python 3）').volatile(),
   stateDir: z.string().default('').description('状态目录（留空使用 ~/.dsh/code-mcp）').volatile(),
+  commandConfigPath: z.string().default('').description('扩展命令配置文件（留空使用 <状态目录>/commands.json）').volatile(),
   baseRoot: z.string().default('').description('默认工作目录（留空使用第一个可用绑定路径）').volatile(),
   subagentProvider: z.string().default('').description('DSH 子代理供应商 provider（留空使用 DSH 当前默认）').volatile(),
   subagentModel: z.string().default('').description('DSH 子代理模型 model（留空使用 DSH 当前默认）').volatile(),
@@ -109,6 +112,7 @@ export interface ResolvedConfig {
   publicBase: string
   pythonPath: string
   stateDir: string
+  commandConfigPath: string
   baseRoot: string
   subagentProvider: string
   subagentModel: string
@@ -158,6 +162,8 @@ export function readConfig(config: Config): ResolvedConfig {
   const port = Number.isInteger(portRaw) && portRaw > 0 && portRaw <= 65535 ? portRaw : DEFAULT_PORT
   const stateRaw = config.stateDir.get().trim()
   const stateDir = stateRaw === '' ? join(homedir(), '.dsh', 'code-mcp') : expandPath(stateRaw)
+  const commandRaw = config.commandConfigPath.get().trim()
+  const commandConfigPath = commandRaw === '' ? join(stateDir, 'commands.json') : expandPath(commandRaw, stateDir)
   const keys: ResolvedKey[] = []
   for (const [index, raw] of (config.keys.get() ?? []).entries()) {
     if (raw === null || typeof raw !== 'object') continue
@@ -180,6 +186,7 @@ export function readConfig(config: Config): ResolvedConfig {
     publicBase: config.publicBase.get().trim().replace(/\/+$/, ''),
     pythonPath: config.pythonPath.get().trim(),
     stateDir,
+    commandConfigPath,
     baseRoot: expandPath(config.baseRoot.get()),
     subagentProvider: config.subagentProvider.get().trim(),
     subagentModel: config.subagentModel.get().trim(),

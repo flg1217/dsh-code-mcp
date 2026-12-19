@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "commands": [
+    {
+      "id": "hello",
+      "title": "Hello extension",
+      "description": "Example extension command; copy this file and replace it with project-specific commands.",
+      "timeoutSeconds": 30,
+      "parameters": {
+        "name": {
+          "type": "string",
+          "required": true,
+          "description": "Name printed by the example command.",
+          "pattern": "^[A-Za-z0-9 _.\\-]{1,40}$"
+        }
+      },
+      "steps": [
+        {
+          "name": "print",
+          "program": "${python}",
+          "args": ["-c", "import sys; print('hello', sys.argv[1])", "${name}"],
+          "cwd": ".",
+          "timeoutSeconds": 30
+        }
+      ]
+    },
+    {
+      "id": "project_task",
+      "title": "Project-specific wrapper",
+      "description": "Template for project-only automation. Put the real script in your project, not in dsh-code-mcp.",
+      "timeoutSeconds": 900,
+      "maxConcurrency": 1,
+      "parameters": {
+        "mode": {
+          "type": "string",
+          "required": true,
+          "enum": ["check", "run"],
+          "description": "Project command mode."
+        }
+      },
+      "steps": [
+        {
+          "name": "project-script",
+          "program": "${python}",
+          "args": ["scripts/project_task.py", "--mode", "${mode}"],
+          "cwd": ".",
+          "timeoutSeconds": 900
+        }
+      ]
+    }
+  ]
+}

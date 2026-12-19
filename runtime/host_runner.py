@@ -97,6 +97,14 @@ else:
     ROOTS = _discover_roots(ROOT)
 
 
+COMMAND_SPECS, COMMAND_ERRORS, COMMAND_CONFIG_PATH = (
+    plugin_config.load_command_catalog(PLUGIN_CONFIG) if PLUGIN_CONFIG is not None
+    else ({}, [], None)
+)
+_COMMAND_SEMAPHORES: dict[str, threading.Semaphore] = {}
+_COMMAND_SEM_LOCK = threading.Lock()
+
+
 def _root_path(value: str | None) -> Path:
     if value is None or not str(value).strip():
         return ROOT
@@ -2828,6 +2836,70 @@ def run_docker(request_id: str, payload: dict) -> dict:
 
 
 # --------------------------------------------------------------------------- #
+# Declarative extension commands (commands.json)
+# --------------------------------------------------------------------------- #
+
+def _command_semaphore(spec: dict) -> threading.Semaphore | None:
+    limit = int(spec.get("maxConcurrency") or 0)
+    if limit <= 0:
+        return None
+    with _COMMAND_SEM_LOCK:
+        semaphore = _COMMAND_SEMAPHORES.get(spec["id"])
+        if semaphore is None:
+            semaphore = threading.Semaphore(limit)
+            _COMMAND_SEMAPHORES[spec["id"]] = semaphore
+        return semaphore
+
+
+def run_command(request_id: str, payload: dict) -> dict:
+    """Run an admin-configured command from commands.json with fixed argv."""
+    command_id = str(payload.get("command") or "").strip()
+    spec = COMMAND_SPECS.get(command_id)
+    if spec is None:
+        detail = "; ".join(COMMAND_ERRORS) if COMMAND_ERRORS else "未配置扩展命令"
+        raise ValueError(f"未知扩展命令：{command_id or '(空)'}；{detail}")
+    params = plugin_config.validate_command_params(spec, payload.get("params") or {})
+    base = _root_path(payload.get("root"))
+    fixed_root = str(spec.get("root") or "").strip()
+    if fixed_root:
+        wanted = _root_path(fixed_root)
+        if wanted != base:
+            raise ValueError(f"命令 {command_id} 固定使用 root={fixed_root}")
+        base = wanted
+    steps = plugin_config.render_command_steps(spec, params, base)
+    deadline = time.monotonic() + int(spec.get("timeoutSeconds") or 3600)
+    semaphore = _command_semaphore(spec)
+    acquired = False
+    results: list[dict] = []
+    error: str | None = None
+    try:
+        if semaphore is not None:
+            remaining = max(0.1, deadline - time.monotonic())
+            acquired = semaphore.acquire(timeout=remaining)
+            if not acquired:
+                raise TimeoutError(f"等待命令 {command_id} 的并发槽位超时")
+        for step in steps:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"命令 {command_id} 总体超时")
+            timeout = max(1, int(min(int(step.get("timeoutSeconds") or 300), remaining)))
+            step_result = _run([step["program"], *step["args"]], step["cwd"],
+                               timeout=timeout, env=step.get("env") or {})
+            step_result["name"] = step.get("name") or "step"
+            results.append(step_result)
+            if step_result.get("exit") != 0:
+                break
+    except Exception as exc:
+        error = f"{type(exc).__name__}: {exc}"
+    finally:
+        if acquired and semaphore is not None:
+            semaphore.release()
+    ok = error is None and len(results) == len(steps) and all(item.get("exit") == 0 for item in results)
+    return {"id": request_id, "ok": ok, "command": command_id,
+            "steps": results, **({"error": error} if error else {})}
+
+
+# --------------------------------------------------------------------------- #
 # 队列 / 守护
 # --------------------------------------------------------------------------- #
 
@@ -2879,6 +2951,8 @@ def _process_request(req: dict, request_path: Path, result_path: Path) -> None:
             result = run_screenshot(request_id, payload)
         elif kind == "docker":
             result = run_docker(request_id, payload)
+        elif kind == "command":
+            result = run_command(request_id, payload)
         else:
             raise ValueError(f"未知任务类型：{kind}")
     except Exception as exc:
@@ -2969,6 +3043,8 @@ def _claim_and_process_normal(request_path: Path) -> bool:
                 result = run_screenshot(request_id, payload)
             elif kind == "docker":
                 result = run_docker(request_id, payload)
+            elif kind == "command":
+                result = run_command(request_id, payload)
             else:
                 raise ValueError(f"未知普通任务类型：{kind}")
         except Exception as exc:

@@ -25,6 +25,7 @@ export interface ConfigInput {
     publicBase?: string;
     pythonPath?: string;
     stateDir?: string;
+    commandConfigPath?: string;
     baseRoot?: string;
     subagentProvider?: string;
     subagentModel?: string;
@@ -44,6 +45,7 @@ export interface Config {
     publicBase: Volatile<string>;
     pythonPath: Volatile<string>;
     stateDir: Volatile<string>;
+    commandConfigPath: Volatile<string>;
     baseRoot: Volatile<string>;
     subagentProvider: Volatile<string>;
     subagentModel: Volatile<string>;
@@ -72,6 +74,7 @@ export interface ResolvedConfig {
     publicBase: string;
     pythonPath: string;
     stateDir: string;
+    commandConfigPath: string;
     baseRoot: string;
     subagentProvider: string;
     subagentModel: string;

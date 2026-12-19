@@ -107,6 +107,10 @@ else:
 KEY_POLICY: dict[str, dict] = (
     plugin_config.build_key_policy(PLUGIN_CONFIG, ROOTS) if PLUGIN_CONFIG is not None else {}
 )
+COMMAND_SPECS, COMMAND_ERRORS, COMMAND_CONFIG_PATH = (
+    plugin_config.load_command_catalog(PLUGIN_CONFIG) if PLUGIN_CONFIG is not None
+    else ({}, [], None)
+)
 _ACTIVE_ROOT = contextvars.ContextVar("code_mcp_active_root", default=BASE_ROOT)
 _ACTIVE_ROOT_NAME = contextvars.ContextVar("code_mcp_active_root_name", default=BASE_ROOT.name)
 
@@ -156,6 +160,15 @@ def tool_list_roots(allowed: list[str] | set[str] | None = None) -> str:
         items.append({"name": name, "path": str(path), "default": name == default_name,
                       "worktree": (path / ".git").is_file(), "git": (path / ".git").exists()})
     return json.dumps({"default": default_name, "roots": items}, ensure_ascii=False, indent=2)
+
+
+def tool_list_commands(allowed: list[str] | set[str] | None = None) -> str:
+    """Return the admin-configured extension commands and their parameter schemas."""
+    commands = [plugin_config.public_command_spec(spec)
+                for spec in sorted(COMMAND_SPECS.values(), key=lambda item: item["id"])
+                if not spec.get("root") or allowed is None or spec["root"] in set(allowed)]
+    return json.dumps({"commands": commands, "errors": COMMAND_ERRORS},
+                      ensure_ascii=False, indent=2)
 # 状态目录：口令 / client.json / token / 截图 / 宿主机任务队列。默认放用户目录，不污染项目
 STATE_DIR = Path(_arg("state", os.environ.get("CODE_MCP_STATE_DIR")
                       or (PLUGIN_CONFIG or {}).get("stateDir")
@@ -495,7 +508,8 @@ TASK_LOCK = threading.Lock()
 AGENT_TASK_LOCK = threading.Lock()
 HOST_TASK_TIMEOUT_DEFAULT = 20
 HOST_TASK_TIMEOUT_MAX = 3600
-HOST_TOOL_NAMES = frozenset({"run_npm", "docker_ops", "screenshot_page", "get_host_task"})
+HOST_TOOL_NAMES = frozenset({"run_npm", "docker_ops", "screenshot_page", "get_host_task",
+                             "run_command"})
 
 
 def _read_json(path: Path) -> dict | None:
@@ -911,6 +925,45 @@ def tool_docker_ops(op: str, service: str = "", container: str = "", tail: int =
     return "\n".join(lines)[:MAX_OUT]
 
 
+def tool_run_command(command_id: str, params: dict | None = None, root: str | None = None,
+                     wait_seconds: int = HOST_TASK_TIMEOUT_DEFAULT, *, caller_id: str = "",
+                     allowed_roots: list[str] | set[str] | None = None) -> str:
+    """Run an extension command declared in commands.json (fixed argv, no shell)."""
+    command_id = str(command_id or "").strip()
+    spec = COMMAND_SPECS.get(command_id)
+    if spec is None:
+        detail = "；".join(COMMAND_ERRORS) if COMMAND_ERRORS else "请先用 list_commands 查看可用命令"
+        raise ValueError(f"未知扩展命令：{command_id or '(空)'}；{detail}")
+    fixed_root = str(spec.get("root") or "").strip()
+    if fixed_root:
+        if root and _root_name_for(root, allowed_roots) != fixed_root:
+            raise ValueError(f"命令 {command_id} 固定使用 root={fixed_root}")
+        if allowed_roots is not None and fixed_root not in set(allowed_roots):
+            raise ValueError(f"当前密钥无权访问命令 {command_id} 的 root={fixed_root}")
+        target_root = fixed_root
+    else:
+        target_root = _root_name_for(root, allowed_roots)
+    if target_root not in ROOTS:
+        raise ValueError(f"未知 root：{target_root}")
+    validated = plugin_config.validate_command_params(spec, params or {})
+    payload = {"command": command_id, "params": validated}
+    if target_root != BASE_ROOT.name:
+        payload["root"] = target_root
+    root_token = _ACTIVE_ROOT.set(ROOTS[target_root])
+    name_token = _ACTIVE_ROOT_NAME.set(target_root)
+    try:
+        result = _host_task("command", payload, wait_seconds, caller_id)
+    finally:
+        _ACTIVE_ROOT.reset(root_token)
+        _ACTIVE_ROOT_NAME.reset(name_token)
+    if result.get("state") in ("queued", "running"):
+        return _pending_host_task(result)
+    ok = bool(result.get("ok"))
+    lines = [f"{'✅ 成功' if ok else '❌ 失败'}  扩展命令 {command_id}  任务 {result.get('id')}"]
+    lines.extend(_step_lines(result))
+    return "\n".join(lines)[:MAX_OUT]
+
+
 def tool_screenshot(url: str, actions: list | None = None, wait_ms: int = 1500,
                     mobile: bool = True, width: int = 0, height: int = 0,
                     snapshot: bool = True, js: str = "", build_script: str = "",
@@ -983,6 +1036,14 @@ TOOLS = [
     {
         "name": "list_roots",
         "description": "列出当前 MCP 可用的全部根目录（默认主工作树，以及同父目录下命名匹配的 Git worktree）。",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "list_commands",
+        "description": (
+            "列出管理员通过 commands.json 配置的扩展命令及参数。"
+            "这些命令由项目方提供，核心只按固定 argv 执行，不接受任意 shell 字符串。"
+        ),
         "inputSchema": {"type": "object", "properties": {}},
     },
     {
@@ -1161,6 +1222,27 @@ TOOLS = [
         },
     },
     {
+        "name": "run_command",
+        "description": (
+            "执行 list_commands 暴露的扩展命令。命令由管理员在 commands.json 中定义；"
+            "本工具只接受命令 ID 和声明过的参数，按固定 argv 启动，不经过 shell。"
+            "长命令会返回 queued/running，用 get_host_task 查询状态。"
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "command_id": {"type": "string", "description": "list_commands 返回的命令 ID"},
+                "params": {"type": "object", "additionalProperties": True,
+                           "description": "命令声明的参数对象"},
+                "root": {"type": "string", "description": "可选根目录别名"},
+                "wait_seconds": {"type": "integer", "minimum": 0, "maximum": HOST_TASK_TIMEOUT_MAX,
+                                 "default": HOST_TASK_TIMEOUT_DEFAULT,
+                                 "description": "本次等待秒数，0 立即返回任务 ID"},
+            },
+            "required": ["command_id"],
+        },
+    },
+    {
         "name": "screenshot_page",
         "description": (
             "用宿主机浏览器打开本机页面、按步骤点击/填表、截图。**Gemini 端不会把 MCP 图片块送进视觉上下文**，"
@@ -1199,7 +1281,7 @@ TOOLS = [
     {
         "name": "get_host_task",
         "description": (
-            "按任务 ID 查询 run_npm、docker_ops 或 screenshot_page 的状态和最终输出。"
+            "按任务 ID 查询 run_npm、docker_ops、screenshot_page 或 run_command 的状态和最终输出。"
             "使用提交时的同一个 root 和对话。queued 或 running 时稍后再查。"
         ),
         "inputSchema": {
@@ -1373,6 +1455,7 @@ for _tool in TOOLS:
 
 IMPL = {
     "list_roots": tool_list_roots,
+    "list_commands": tool_list_commands,
     "list_files": tool_list_files,
     "read_file": tool_read_file,
     "write_file": tool_write_file,
@@ -1384,6 +1467,7 @@ IMPL = {
     "git_commit": tool_git_commit,
     "run_npm": tool_run_npm,
     "docker_ops": tool_docker_ops,
+    "run_command": tool_run_command,
     "screenshot_page": tool_screenshot,
     "get_host_task": tool_get_host_task,
     "spawn_agent": tool_spawn_agent,
@@ -1439,6 +1523,7 @@ def mcp_dispatch(handler: BaseHTTPRequestHandler, req: dict, caller_id: str = ""
                 "run_shell 跑测试，最后 git_status + git_commit 按具体路径提交。"
                 "npm 与浏览器相关操作走 run_npm / screenshot_page（需要宿主机执行器）。"
                 "收到 queued 或 running 时，用 get_host_task 查询原任务。"
+                "项目专用操作通过 list_commands 查看，再用 run_command 按声明参数执行；不要猜测命令。"
                 "需要并发独立工作或继续同一 DSH 子代理会话时，用 spawn_agent / list_agents / wait_agent / "
                 "send_message / followup_task / interrupt_agent；不要把一个工具调用当成阻塞宿主机的队列。"
                 "可用 list_roots 查看多个工作树；工作区工具可传 root 别名切换根目录，默认是主工作树。"
@@ -1464,11 +1549,13 @@ def mcp_dispatch(handler: BaseHTTPRequestHandler, req: dict, caller_id: str = ""
             args = dict(args)
             if name == "list_roots":
                 out = tool_list_roots(allowed_roots)
+            elif name == "list_commands":
+                out = tool_list_commands(allowed_roots)
             elif name in ROOT_AWARE:
                 root_name = _root_name_for(args.pop("root", None), allowed_roots)
                 root_token = _ACTIVE_ROOT.set(ROOTS[root_name])
                 name_token = _ACTIVE_ROOT_NAME.set(root_name)
-            if name == "list_roots":
+            if name in ("list_roots", "list_commands"):
                 pass
             elif name in AGENT_TOOL_NAMES:
                 if name == "get_current_session_info":
@@ -1482,7 +1569,10 @@ def mcp_dispatch(handler: BaseHTTPRequestHandler, req: dict, caller_id: str = ""
                         raise ValueError("caller_id 是宿主内部字段，不接受客户端传入")
                     out = fn(**args, **kwargs)
             elif name in HOST_TOOL_NAMES:
-                out = fn(**args, caller_id=caller_id)
+                kwargs = {"caller_id": caller_id}
+                if name == "run_command":
+                    kwargs["allowed_roots"] = allowed_roots
+                out = fn(**args, **kwargs)
             else:
                 out = fn(**args)
             _tool_log(name, started, True)
@@ -1850,7 +1940,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"ok": True, "tools": len(TOOLS), "root": str(ROOT),
                                      "runner_online": _runner_heartbeat() is not None,
                                      "auth": "keys" if (PLUGIN_CONFIG is not None or KEY_POLICY) else "oauth",
-                                     "keys": len(KEY_POLICY),
+                                     "keys": len(KEY_POLICY), "commands": len(COMMAND_SPECS),
                                      "roots": [{"name": n, "path": str(p)} for n, p in sorted(ROOTS.items())]})
         if path.startswith("/shots/"):
             name = path[len("/shots/"):]
