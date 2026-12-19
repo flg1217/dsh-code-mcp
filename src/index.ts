@@ -79,7 +79,7 @@ export function apply(ctx: Context, config: Config): void {
     }, 'code-mcp: model catalog')
   })
 
-  ctx.inject(['sessionController', 'agents', 'sessions', 'workspaceRegistry', 'sessionTitle', 'llm'], (child) => {
+  ctx.inject(['sessionController', 'agents', 'sessions', 'workspaceRegistry', 'sessionTitle', 'llm', 'permissionPresets'], (child) => {
     child.effect(() => {
       agentBridge.setScope(child)
       return () => agentBridge.clearScope(child)

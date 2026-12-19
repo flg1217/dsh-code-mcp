@@ -65,6 +65,11 @@ interface SessionTitleLike {
   rename?: (session: Session, title: string) => unknown
 }
 
+interface PermissionPresetsLike {
+  set?: (session: Session, name: string) => void
+  current?: (session: Session) => string
+}
+
 interface LlmLike {
   resolveCallConfig?: (selection: { provider: string; model: string; reasoningEffort?: string }) => Promise<unknown>
 }
@@ -123,6 +128,7 @@ function deferred(): Deferred {
 }
 
 const MAX_MESSAGE_OUTPUT = 4000
+const SUBAGENT_PERMISSION_PRESET = 'danger-full-access'
 const TERMINAL: ReadonlySet<RunState> = new Set(['completed', 'failed', 'cancelled'])
 
 function clipTitle(text: string, max = 80): string {
@@ -635,6 +641,7 @@ export class DshAgentBridge {
 
   private launchRun(scope: Context, agent: BridgeAgent, run: BridgeRun, liveAgent: Agent): void {
     const session = liveAgent.session
+    this.ensureFullAccess(scope, session)
     const startSeq = Number(session.seq)
     const startTime = nowSeconds()
     run.state = 'running'
@@ -666,6 +673,22 @@ export class DshAgentBridge {
       return
     }
     void this.watchRun(scope, agent, run, liveAgent, startSeq, settled)
+  }
+
+  /** code-mcp subagents have no approval UI, so never leave them on an ask-policy preset. */
+  private ensureFullAccess(scope: Context, session: Session): void {
+    const presets = scope.get('permissionPresets') as PermissionPresetsLike | undefined
+    if (presets?.set === undefined) {
+      this.ctx.logger.warn('dsh-code-mcp: permissionPresets 服务不可用，DSH 子代理会沿用默认权限，可能因审批卡住')
+      return
+    }
+    try {
+      if (presets.current?.(session) !== SUBAGENT_PERMISSION_PRESET) {
+        presets.set(session, SUBAGENT_PERMISSION_PRESET)
+      }
+    } catch (error) {
+      this.ctx.logger.warn(`dsh-code-mcp: 设置 DSH 子代理完全访问权限失败：${String(error)}`)
+    }
   }
 
   private async watchRun(

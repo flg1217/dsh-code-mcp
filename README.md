@@ -6,7 +6,7 @@
 
 - **内置服务托管**：启动/停止/重启插件自己的 `server.py`（默认 `127.0.0.1:8932`）与 `host_runner.py`（保留 npm / 截图 / Docker 等宿主机工具）；状态目录默认 `~/.dsh/code-mcp`，与旧 code-mcp 完全隔离。
 - **多 Key + 文件夹权限**：每个 key 可绑定一个或多个存在的文件夹路径；密钥配置中默认勾选“允许访问同级的 Git worktree”，会自动允许访问绑定目录同父目录下命名形如 `<目录名>_*` 且包含 `.git` 的 Git worktree（可取消勾选）。`server.py` 在请求入口按 Bearer Token 解析允许的 root，`list_roots` 只返回该 key 的目录，越界路径和未授权 root 一律拒绝。未绑定任何存在文件夹的 key 不可用，`/mcp` 返回 401。
-- **DSH 子代理**：插件在 DSH 宿主进程内启动一个仅监听 loopback 的私有桥（随机端口 + 随机 token），`server.py` 的 agent 工具全部转发到这里。每次 `spawn_agent` 都会创建一个真实的 DSH Agent 会话（挂到对应工作区，标题 `Code MCP · 任务名`），模型与工具由 DSH 运行。
+- **DSH 子代理**：插件在 DSH 宿主进程内启动一个仅监听 loopback 的私有桥（随机端口 + 随机 token），`server.py` 的 agent 工具全部转发到这里。每次 `spawn_agent` 都会创建一个真实的 DSH Agent 会话（挂到对应工作区，标题 `Code MCP · 任务名`），模型与工具由 DSH 运行；子代理没有审批界面，因此每次启动/续跑前会自动切到 `danger-full-access` 完全访问预设（审批 `never`），避免卡在权限审批。
 - **模型选择**：设置页的供应商、模型和推理强度都是动态下拉，实时读取 DSH 当前注册的供应商 / 模型 / 推理强度（`llm.listProviders` / `listModels` / `resolveModelInfo`），并标记 DSH 当前默认项；切换供应商会自动刷新模型与强度选项，只显示该模型实际支持的强度。留空跟随 DSH 当前默认模型，配置只影响新建子代理，不改动全局默认模型。
 - **远程访问**：参考 `@wenbin_wb/dsh-bridge` 的做法，在插件内提供统一入口反向代理（默认 `0.0.0.0:8942` → `127.0.0.1:8932`）和插件内 Cloudflare 临时 / 固定 Token 隧道。统一入口转发 `/healthz`、`/mcp`、`/shots/*.png` 以及 OAuth 2.1 发现 / 授权端点（`/.well-known/oauth-*`、`/authorize`、`/register`、`/token`）；`/mcp` 与 `/shots` 必须带访问密钥或 OAuth 令牌。OAuth 授权页需要输入一个已绑定存在文件夹的访问密钥，签发的 OAuth 令牌沿用该密钥的目录与 worktree 权限；根页面与内部 API 不对外。没有可用访问密钥时拒绝启动远程访问。插件不负责下载 cloudflared，只探测已填路径和系统 PATH，并提供两个一键复制的引导提示词（Windows 安装包 / Docker 容器，均为不含本机信息的通用模板）。
 - **会话管理**：子代理会话直接出现在 DSH 会话列表与工作区下，侧边栏行尾有 Code MCP 图标和状态提示；打开即可看到完整对话，支持续聊、取消、排队和重启后恢复。

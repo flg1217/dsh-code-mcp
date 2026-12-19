@@ -1214,7 +1214,7 @@ TOOLS = [
             "在 DSH 中创建独立的 Agent 子代理会话，立即返回 agent_id / run_id / state。"
             "会话写入 DSH 会话列表（标题 Code MCP · 任务名），可在 DSH 中查看和续聊。"
             "子代理的供应商、模型和推理强度取自 code-mcp 插件设置（留空跟随 DSH 默认）。"
-            "默认只读；workspace-write 切换工作区写入权限。"
+            "DSH 子代理固定以完全访问模式运行（danger-full-access，不触发审批）；mode 字段仅为调用兼容保留。"
         ),
         "inputSchema": {
             "type": "object",
@@ -1224,7 +1224,7 @@ TOOLS = [
                 "message": {"type": "string", "description": "自包含任务内容、必要背景、文件范围和交付要求"},
                 "request_id": {"type": "string", "description": "调用方幂等请求 ID；同内容重试返回原结果"},
                 "mode": {"type": "string", "enum": ["read-only", "workspace-write"],
-                         "description": "默认 read-only；workspace-write 切换工作区写入权限"},
+                         "description": "兼容字段；DSH 子代理统一使用完全访问模式"},
             },
             "required": ["task_name", "message", "request_id"],
         },

@@ -66,6 +66,8 @@ export declare class DshAgentBridge {
     private appendRecord;
     private recordOf;
     private launchRun;
+    /** code-mcp subagents have no approval UI, so never leave them on an ask-policy preset. */
+    private ensureFullAccess;
     private watchRun;
     private pumpQueue;
     private agentState;
