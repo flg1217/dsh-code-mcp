@@ -1296,7 +1296,7 @@ TOOLS = [
             "在 DSH 中创建独立的 Agent 子代理会话，立即返回 agent_id / run_id / state。"
             "会话写入 DSH 会话列表（标题 Code MCP · 任务名），可在 DSH 中查看和续聊。"
             "子代理的供应商、模型和推理强度取自 code-mcp 插件设置（留空跟随 DSH 默认）。"
-            "默认只读；workspace-write 切换工作区写入权限。"
+            "DSH 子代理固定以完全访问模式运行（danger-full-access，不触发审批）；mode 字段仅为调用兼容保留。"
         ),
         "inputSchema": {
             "type": "object",
@@ -1306,7 +1306,7 @@ TOOLS = [
                 "message": {"type": "string", "description": "自包含任务内容、必要背景、文件范围和交付要求"},
                 "request_id": {"type": "string", "description": "调用方幂等请求 ID；同内容重试返回原结果"},
                 "mode": {"type": "string", "enum": ["read-only", "workspace-write"],
-                         "description": "默认 read-only；workspace-write 切换工作区写入权限"},
+                         "description": "兼容字段；DSH 子代理统一使用完全访问模式"},
             },
             "required": ["task_name", "message", "request_id"],
         },
@@ -1343,8 +1343,9 @@ TOOLS = [
     {
         "name": "send_message",
         "description": (
-            "向运行中或排队中的 DSH 子代理追加下一条指示。返回 queued 和预留的下一轮 run_id；"
-            "当前轮结束后按原会话顺序恢复。代理空闲时请用 followup_task。"
+            "向运行中的 DSH 子代理实时插入一条指令（steer）：消息进入当前轮的下一个 step 边界，"
+            "由模型在当前会话中直接处理，不会等当前轮结束后另起一轮；返回的 run_id 为当前运行轮次。"
+            "代理当前没有运行中的轮次时请用 followup_task。"
         ),
         "inputSchema": {
             "type": "object",
@@ -1360,7 +1361,8 @@ TOOLS = [
     {
         "name": "followup_task",
         "description": (
-            "在空闲时恢复指定子代理的原 DSH 会话并创建新一轮；忙时进入同一有序消息队列。"
+            "在空闲时恢复指定子代理的原 DSH 会话并创建新一轮；忙时进入同一有序消息队列，等待当前轮"
+            "（包括通过 send_message 实时插入的指令）结束后执行。"
             "不能扩大原权限，也没有可恢复会话时会明确失败，不会偷偷新建会话。"
         ),
         "inputSchema": {
@@ -1525,7 +1527,8 @@ def mcp_dispatch(handler: BaseHTTPRequestHandler, req: dict, caller_id: str = ""
                 "收到 queued 或 running 时，用 get_host_task 查询原任务。"
                 "项目专用操作通过 list_commands 查看，再用 run_command 按声明参数执行；不要猜测命令。"
                 "需要并发独立工作或继续同一 DSH 子代理会话时，用 spawn_agent / list_agents / wait_agent / "
-                "send_message / followup_task / interrupt_agent；不要把一个工具调用当成阻塞宿主机的队列。"
+                "send_message / followup_task / interrupt_agent；send_message 用于向运行中的子代理实时插入指令，"
+                "followup_task 用于空闲续聊或排队下一轮。不要把一个工具调用当成阻塞宿主机的队列。"
                 "可用 list_roots 查看多个工作树；工作区工具可传 root 别名切换根目录，默认是主工作树。"
             ),
         }}

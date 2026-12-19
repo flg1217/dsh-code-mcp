@@ -65,6 +65,11 @@ interface SessionTitleLike {
   rename?: (session: Session, title: string) => unknown
 }
 
+interface PermissionPresetsLike {
+  set?: (session: Session, name: string) => void
+  current?: (session: Session) => string
+}
+
 interface LlmLike {
   resolveCallConfig?: (selection: { provider: string; model: string; reasoningEffort?: string }) => Promise<unknown>
 }
@@ -123,6 +128,7 @@ function deferred(): Deferred {
 }
 
 const MAX_MESSAGE_OUTPUT = 4000
+const SUBAGENT_PERMISSION_PRESET = 'danger-full-access'
 const TERMINAL: ReadonlySet<RunState> = new Set(['completed', 'failed', 'cancelled'])
 
 function clipTitle(text: string, max = 80): string {
@@ -348,8 +354,8 @@ export class DshAgentBridge {
   private async handleAction(action: string, callerId: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
     switch (action) {
       case 'spawn_agent': return await this.spawnAgent(callerId, args)
-      case 'send_message': return await this.enqueueMessage(callerId, args, false)
-      case 'followup_task': return await this.enqueueMessage(callerId, args, true)
+      case 'send_message': return await this.steerAgent(callerId, args)
+      case 'followup_task': return await this.enqueueFollowup(callerId, args)
       case 'interrupt_agent': return await this.interruptAgent(callerId, args)
       case 'list_agents': return { agents: [...this.agents.values()].filter(agent => agent.callerId === callerId).map(agent => this.agentView(agent)) }
       case 'get_runs': return this.getRuns(callerId, args)
@@ -478,22 +484,64 @@ export class DshAgentBridge {
     return response
   }
 
-  private async enqueueMessage(callerId: string, args: Record<string, unknown>, followup: boolean): Promise<Record<string, unknown>> {
+  private async steerAgent(callerId: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
     const scope = this.requireScope()
     const agentId = this.requireText(args.agent_id, 'agent_id', 100)
     const message = this.requireText(args.message, 'message', 20000)
     const requestId = typeof args.request_id === 'string' ? args.request_id.trim() : ''
-    const action = followup ? 'followup_task' : 'send_message'
-    const dedupKey = requestId === '' ? '' : this.dedupKey(callerId, action, requestId)
+    const dedupKey = requestId === '' ? '' : this.dedupKey(callerId, 'send_message', requestId)
+    if (dedupKey !== '' && this.dedup.has(dedupKey)) return this.dedup.get(dedupKey)!
+    const agent = this.agents.get(agentId)
+    if (agent === undefined || agent.callerId !== callerId) throw new Error('agent_id 不存在、已过期或不属于当前调用方')
+    const activeRun = agent.activeRunId === null ? undefined : this.runs.get(agent.activeRunId)
+    if (activeRun === undefined || activeRun.state !== 'running') {
+      throw new Error('该代理当前没有运行中的轮次，请用 followup_task 继续追问')
+    }
+    const liveAgent = await this.ensureLiveAgent(scope, agent.sessionId)
+    // Re-check after the async resume: do not start an untracked turn on an idle agent.
+    if (agent.activeRunId !== activeRun.runId || activeRun.state !== 'running' || liveAgent.status !== 'running') {
+      throw new Error('该代理的活动轮次已结束，请用 followup_task 继续追问')
+    }
+    try {
+      liveAgent.steer(createUserMessage({
+        content: [{ type: 'text', text: message }],
+        source: { kind: 'user' },
+      }))
+    } catch (error) {
+      throw new Error(`实时插入消息失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+    const now = nowSeconds()
+    agent.updatedAt = now
+    const session = liveAgent.session
+    this.appendRecord(agent, session)
+    this.save()
+    const response = {
+      agent_id: agentId,
+      run_id: activeRun.runId,
+      state: activeRun.state,
+      queued: false,
+      delivered: true,
+      delivery: 'steer',
+      pending_messages: agent.queuedRunIds.length,
+    }
+    if (dedupKey !== '') this.rememberDedup(dedupKey, response)
+    return response
+  }
+
+  private async enqueueFollowup(callerId: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const scope = this.requireScope()
+    const agentId = this.requireText(args.agent_id, 'agent_id', 100)
+    const message = this.requireText(args.message, 'message', 20000)
+    const requestId = typeof args.request_id === 'string' ? args.request_id.trim() : ''
+    const dedupKey = requestId === '' ? '' : this.dedupKey(callerId, 'followup_task', requestId)
     if (dedupKey !== '' && this.dedup.has(dedupKey)) return this.dedup.get(dedupKey)!
     const agent = this.agents.get(agentId)
     if (agent === undefined || agent.callerId !== callerId) throw new Error('agent_id 不存在、已过期或不属于当前调用方')
     const busy = agent.activeRunId !== null || agent.queuedRunIds.length > 0
-    if (!followup && !busy) throw new Error('该代理当前空闲，请用 followup_task 继续追问')
     const now = nowSeconds()
     const runId = `run_${randomBytes(8).toString('hex')}`
     const run: BridgeRun = {
-      runId, agentId, callerId, kind: followup ? 'followup' : 'message', message, mode: agent.mode,
+      runId, agentId, callerId, kind: 'followup', message, mode: agent.mode,
       state: 'queued', createdAt: now, startedAt: null, finishedAt: null, elapsedMs: null,
       result: null, error: null, cancelRequested: false,
     }
@@ -635,6 +683,7 @@ export class DshAgentBridge {
 
   private launchRun(scope: Context, agent: BridgeAgent, run: BridgeRun, liveAgent: Agent): void {
     const session = liveAgent.session
+    this.ensureFullAccess(scope, session)
     const startSeq = Number(session.seq)
     const startTime = nowSeconds()
     run.state = 'running'
@@ -666,6 +715,22 @@ export class DshAgentBridge {
       return
     }
     void this.watchRun(scope, agent, run, liveAgent, startSeq, settled)
+  }
+
+  /** code-mcp subagents have no approval UI, so never leave them on an ask-policy preset. */
+  private ensureFullAccess(scope: Context, session: Session): void {
+    const presets = scope.get('permissionPresets') as PermissionPresetsLike | undefined
+    if (presets?.set === undefined) {
+      this.ctx.logger.warn('dsh-code-mcp: permissionPresets 服务不可用，DSH 子代理会沿用默认权限，可能因审批卡住')
+      return
+    }
+    try {
+      if (presets.current?.(session) !== SUBAGENT_PERMISSION_PRESET) {
+        presets.set(session, SUBAGENT_PERMISSION_PRESET)
+      }
+    } catch (error) {
+      this.ctx.logger.warn(`dsh-code-mcp: 设置 DSH 子代理完全访问权限失败：${String(error)}`)
+    }
   }
 
   private async watchRun(
