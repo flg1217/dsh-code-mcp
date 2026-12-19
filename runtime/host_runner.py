@@ -37,6 +37,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tomllib
@@ -399,9 +400,10 @@ def _run(cmd: list[str], cwd: Path, timeout: int, env: dict | None = None,
          tail_limit: int = 6000) -> dict:
     started = time.time()
     proc: subprocess.Popen | None = None
+    output = tempfile.TemporaryFile(mode="w+b")
     kwargs: dict = {
-        "cwd": str(cwd), "stdin": subprocess.DEVNULL, "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE, "env": {**os.environ, **(env or {})},
+        "cwd": str(cwd), "stdin": subprocess.DEVNULL, "stdout": output,
+        "stderr": subprocess.STDOUT, "env": {**os.environ, **(env or {})},
         "creationflags": CREATE_NO_WINDOW,
     }
     if os.name == "nt":
@@ -409,46 +411,37 @@ def _run(cmd: list[str], cwd: Path, timeout: int, env: dict | None = None,
     else:
         kwargs["start_new_session"] = True
     try:
-        proc = subprocess.Popen(cmd, **kwargs)
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        if proc is not None:
-            # 只杀父进程会让 npm/pytest 之类的孙进程继续持有管道，主队列随 communicate() 永久卡住。
+        try:
+            proc = subprocess.Popen(cmd, **kwargs)
+        except FileNotFoundError as exc:
+            return {"cmd": " ".join(cmd), "exit": 127, "seconds": round(time.time() - started, 1),
+                    "tail": f"找不到命令：{exc}"}
+        except OSError as exc:
+            return {"cmd": " ".join(cmd), "exit": 126, "seconds": round(time.time() - started, 1),
+                    "tail": f"无法启动命令：{exc}"}
+        timed_out = False
+        try:
+            # 不要用 PIPE + communicate()：npm 脚本的孙进程可能继承管道句柄，
+            # 子进程退出后 reader 线程仍等不到 EOF，worker 会永久卡住。
+            proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
             _terminate_process_tree(proc)
             try:
-                proc.communicate(timeout=5)
-            except (subprocess.TimeoutExpired, OSError, ValueError):
-                try:
-                    proc.kill()
-                except (OSError, ValueError):
-                    pass
-                for stream in (proc.stdout, proc.stderr):
-                    try:
-                        if stream is not None:
-                            stream.close()
-                    except (OSError, ValueError):
-                        pass
-                try:
-                    proc.wait(timeout=3)
-                except (OSError, subprocess.TimeoutExpired):
-                    pass
-        return {"cmd": " ".join(cmd), "exit": -1, "seconds": round(time.time() - started, 1),
-                "tail": f"超时（>{timeout}s）"}
-    except FileNotFoundError as exc:
-        if proc is not None:
-            _terminate_process_tree(proc)
-        return {"cmd": " ".join(cmd), "exit": 127, "seconds": round(time.time() - started, 1),
-                "tail": f"找不到命令：{exc}"}
-    except OSError as exc:
-        if proc is not None:
-            _terminate_process_tree(proc)
-        return {"cmd": " ".join(cmd), "exit": 126, "seconds": round(time.time() - started, 1),
-                "tail": f"无法启动命令：{exc}"}
-    combined = (stdout or b"").decode("utf-8", "replace") + \
-               (stderr or b"").decode("utf-8", "replace")
-    return {"cmd": " ".join(cmd), "exit": proc.returncode,
-            "seconds": round(time.time() - started, 1),
-            "tail": ANSI.sub("", combined)[-tail_limit:]}
+                proc.wait(timeout=3)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        output.flush()
+        output.seek(0)
+        combined = output.read().decode("utf-8", "replace")
+        if timed_out:
+            return {"cmd": " ".join(cmd), "exit": -1, "seconds": round(time.time() - started, 1),
+                    "tail": f"超时（>{timeout}s）"}
+        return {"cmd": " ".join(cmd), "exit": proc.returncode,
+                "seconds": round(time.time() - started, 1),
+                "tail": ANSI.sub("", combined)[-tail_limit:]}
+    finally:
+        output.close()
 
 
 def _terminate_process_tree(proc: subprocess.Popen) -> None:
