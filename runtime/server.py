@@ -410,8 +410,13 @@ def tool_grep(pattern: str, include: str = "*", path: str = ".", limit: int = 20
 
 def _shell_command(command: str) -> list[str]:
     if os.name == "nt":
-        shell = shutil.which("pwsh") or shutil.which("powershell")
-        return [shell, "-NoProfile", "-Command", command] if shell else ["cmd", "/c", command]
+        # WindowsApps 里的是打包版（MSIX / AppExecutionAlias，例如别的应用自带的 pwsh）：从隐藏父进程
+        # 启动会走应用激活，可能自己带出一个可见控制台窗口，而且会随宿主应用更新消失。只用本地安装。
+        for name in ("pwsh", "powershell"):
+            shell = shutil.which(name)
+            if shell and "windowsapps" not in shell.lower():
+                return [shell, "-NoProfile", "-Command", command]
+        return ["cmd", "/c", command]
     return ["bash", "-c", command]
 
 
