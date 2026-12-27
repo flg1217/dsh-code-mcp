@@ -41,6 +41,7 @@ export interface RemoteTestServiceResolved {
 
 export interface ConfigInput {
   remoteTestServices?: RemoteTestServiceInput[]
+  remoteTestProxyPort?: number
   enabled?: boolean
   autoStart?: boolean
   host?: string
@@ -63,6 +64,7 @@ export interface ConfigInput {
 
 export interface Config {
   remoteTestServices: Volatile<RemoteTestServiceInput[]>
+  remoteTestProxyPort: Volatile<number>
   enabled: Volatile<boolean>
   autoStart: Volatile<boolean>
   host: Volatile<string>
@@ -89,7 +91,8 @@ export const Config: z<ConfigInput, Config> = z.object({
     hostname: z.string().default(''),
     localPort: z.natural().min(1).max(65535).default(5181),
     apiPort: z.natural().min(1).max(65535).default(10961),
-  })).default([]).description('远程测试服务：公网域名映射到本地端口（面板修改本地端口保存后即时生效）').volatile(),
+  })).default([]).description('远程测试服务：本机隧道域名映射到本地端口（各实例独立配置，保存后热生效）').volatile(),
+  remoteTestProxyPort: z.natural().min(1).max(65535).default(8935).description('本地测试代理监听端口（隧道 Public Hostname 指向此端口）').volatile(),
   enabled: z.boolean().default(true).description('启用 code-mcp 插件').volatile(),
   autoStart: z.boolean().default(true).description('DSH 启动时自动运行 code-mcp 服务').volatile(),
   host: z.string().default('127.0.0.1').description('MCP 监听地址（远程访问需改为 0.0.0.0 并配置 publicBase）').volatile(),
@@ -128,6 +131,7 @@ export interface ResolvedKey {
 
 export interface ResolvedConfig {
   remoteTestServices: RemoteTestServiceResolved[]
+  remoteTestProxyPort: number
   enabled: boolean
   autoStart: boolean
   host: string
@@ -215,8 +219,10 @@ export function readConfig(config: Config): ResolvedConfig {
       apiPort: Number.isInteger(apiPort) && apiPort >= 1 && apiPort <= 65535 ? apiPort : 10961,
     })
   }
+  const proxyPortRaw = Number(config.remoteTestProxyPort.get())
   return {
     remoteTestServices,
+    remoteTestProxyPort: Number.isInteger(proxyPortRaw) && proxyPortRaw >= 1 && proxyPortRaw <= 65535 ? proxyPortRaw : 8935,
     enabled: config.enabled.get(),
     autoStart: config.autoStart.get(),
     host,

@@ -7,7 +7,7 @@
  */
 
 import { spawn, type ChildProcess, type SpawnOptions } from 'node:child_process'
-import { appendFileSync, existsSync, mkdirSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { get as httpGet } from 'node:http'
 import { createServer } from 'node:net'
 import { homedir } from 'node:os'
@@ -161,6 +161,7 @@ function writeFileAtomic(path: string, content: string): void {
 export class CodeMcpServiceManager {
   private serverProc: ChildProcess | undefined
   private runnerProc: ChildProcess | undefined
+  private testProxyProc: ChildProcess | undefined
   private desiredRunning: boolean
   private starting = false
   private disposed = false
@@ -294,6 +295,7 @@ export class CodeMcpServiceManager {
       roots,
       keys,
       remoteTestServices: config.remoteTestServices,
+      remoteTestProxyPort: config.remoteTestProxyPort,
       ...bridgeInfo === undefined ? {} : { dshBridgeUrl: bridgeInfo.url, dshBridgeToken: bridgeInfo.token },
     }
   }
@@ -367,6 +369,7 @@ export class CodeMcpServiceManager {
         this.lastError = `server 启动失败：${error.message}`
       })
       await this.waitHealthy(config.host, config.port, 12_000)
+      this.startTestProxy(config, python, env, configPath)
     } catch (error) {
       this.lastError = error instanceof Error ? error.message : String(error)
       await this.stopNow()
@@ -394,11 +397,26 @@ export class CodeMcpServiceManager {
     throw new Error(this.lastError ?? '服务启动超时：请检查状态目录日志')
   }
 
+  private startTestProxy(config: ResolvedConfig, python: string, env: Record<string, string | undefined>, configPath: string): void {
+    if (this.testProxyProc && this.isAlive(this.testProxyProc)) return
+    if (config.remoteTestServices.length === 0 || this.disposed) return
+    const logFd = openSync(join(config.stateDir, 'plugin-test-proxy.log'), 'a')
+    try {
+      const proc = spawn(python, [join(RUNTIME_DIR, 'remote_test_proxy.py'), '--config', configPath, '--port', String(config.remoteTestProxyPort || 8935)], { cwd: RUNTIME_DIR, env, windowsHide: true, stdio: ['ignore', logFd, logFd] })
+      this.testProxyProc = proc
+      proc.once('exit', () => { if (this.testProxyProc === proc) this.testProxyProc = undefined })
+      proc.once('error', () => {})
+    } finally {
+      closeSync(logFd)
+    }
+  }
+
   private async stopNow(): Promise<void> {
     this.stopping = true
-    const procs = [this.serverProc, this.runnerProc].filter((proc): proc is ChildProcess => proc !== undefined)
+    const procs = [this.serverProc, this.runnerProc, this.testProxyProc].filter((proc): proc is ChildProcess => proc !== undefined)
     this.serverProc = undefined
     this.runnerProc = undefined
+    this.testProxyProc = undefined
     this.health = null
     for (const proc of procs) {
       if (proc.exitCode !== null || proc.pid === undefined) continue

@@ -31,6 +31,7 @@ export interface RemoteTestServiceResolved {
 }
 export interface ConfigInput {
     remoteTestServices?: RemoteTestServiceInput[];
+    remoteTestProxyPort?: number;
     enabled?: boolean;
     autoStart?: boolean;
     host?: string;
@@ -52,6 +53,7 @@ export interface ConfigInput {
 }
 export interface Config {
     remoteTestServices: Volatile<RemoteTestServiceInput[]>;
+    remoteTestProxyPort: Volatile<number>;
     enabled: Volatile<boolean>;
     autoStart: Volatile<boolean>;
     host: Volatile<string>;
@@ -82,6 +84,7 @@ export interface ResolvedKey {
 }
 export interface ResolvedConfig {
     remoteTestServices: RemoteTestServiceResolved[];
+    remoteTestProxyPort: number;
     enabled: boolean;
     autoStart: boolean;
     host: string;

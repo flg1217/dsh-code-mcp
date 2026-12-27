@@ -119,4 +119,5 @@ DSH 子代理链路通过实际 `spawn_agent` / `wait_agent` / `send_message` / 
 
 - **DSH 设置面板配置**：在插件卡片「Code MCP」的「远程测试服务」区可直接编辑每条服务的名称、`hostname`（本机隧道的域名）、`localPort`（本机页面/前端端口）与 `apiPort`（`/api` 后端端口，默认 `10961`），保存到 `remoteTestServices` 后写入运行时快照 `code-mcp-config.json`，代理按 mtime 热加载，改本地端口无需重启代理。
 - **通用纯反向代理（各实例独立配置隧道）**：`runtime/remote_test_proxy.py` 是一个普通的 HTTP 反向代理。每台主机按自身配置启动它（示例：`python runtime/remote_test_proxy.py --config <stateDir>/code-mcp-config.json --host 127.0.0.1 --port 8935`），并把对应隧道的 Public Hostname 指向 `http://host.docker.internal:8935`（或本机 IP 的 `8935`），远程客户端即可访问该主机的本地页面进行测试。
+- **插件自动托管代理进程**：插件启动服务时（配置了非空 `remoteTestServices`）会自动启动 `remote_test_proxy.py` 监听 `remoteTestProxyPort`（默认 `8935`），停止或重启插件服务时一并结束该子进程，无需手工另开脚本。
 - **免密钥、正常登录**：代理只服务已配置的 `hostname`（未登记域名返回 404），按请求 Host 把页面流量转到 `http://127.0.0.1:<localPort>`、`/api` 与 `/socket.io` 转到 `http://127.0.0.1:<apiPort>`；**不使用也不校验 MCP 密钥 / `access_key`**，打开干净网址直接进平台正常登录页，用测试账号正常登录，应用自身的 Cookie 原样透传。

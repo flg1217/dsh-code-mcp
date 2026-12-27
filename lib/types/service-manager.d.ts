@@ -51,6 +51,7 @@ export declare class CodeMcpServiceManager {
     private readonly remote?;
     private serverProc;
     private runnerProc;
+    private testProxyProc;
     private desiredRunning;
     private starting;
     private disposed;
@@ -80,6 +81,7 @@ export declare class CodeMcpServiceManager {
     private isAlive;
     private startNow;
     private waitHealthy;
+    private startTestProxy;
     private stopNow;
     private restartNow;
     private startPolling;
