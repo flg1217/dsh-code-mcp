@@ -293,6 +293,7 @@ export class CodeMcpServiceManager {
       baseRoot,
       roots,
       keys,
+      remoteTestServices: config.remoteTestServices,
       ...bridgeInfo === undefined ? {} : { dshBridgeUrl: bridgeInfo.url, dshBridgeToken: bridgeInfo.token },
     }
   }

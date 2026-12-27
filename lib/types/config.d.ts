@@ -17,7 +17,20 @@ export interface McpKeyInput {
     paths?: string[];
     allowWorktrees?: boolean;
 }
+export interface RemoteTestServiceInput {
+    name?: string;
+    hostname: string;
+    localPort: number;
+    apiPort?: number;
+}
+export interface RemoteTestServiceResolved {
+    name: string;
+    hostname: string;
+    localPort: number;
+    apiPort: number;
+}
 export interface ConfigInput {
+    remoteTestServices?: RemoteTestServiceInput[];
     enabled?: boolean;
     autoStart?: boolean;
     host?: string;
@@ -38,6 +51,7 @@ export interface ConfigInput {
     keys?: McpKeyInput[];
 }
 export interface Config {
+    remoteTestServices: Volatile<RemoteTestServiceInput[]>;
     enabled: Volatile<boolean>;
     autoStart: Volatile<boolean>;
     host: Volatile<string>;
@@ -67,6 +81,7 @@ export interface ResolvedKey {
     allowWorktrees: boolean;
 }
 export interface ResolvedConfig {
+    remoteTestServices: RemoteTestServiceResolved[];
     enabled: boolean;
     autoStart: boolean;
     host: string;

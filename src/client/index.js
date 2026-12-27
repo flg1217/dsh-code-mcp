@@ -138,6 +138,12 @@ window.__ModuleLoader__.load({
         remoteTunnelMode: ['quick', 'token'].includes(src.remoteTunnelMode) ? src.remoteTunnelMode : 'off',
         remoteTunnelToken: '',
         cloudflaredPath: S.value(src.cloudflaredPath),
+        remoteTests: (Array.isArray(src.remoteTestServices) ? src.remoteTestServices : []).map(s => ({
+          name: S.value(s && s.name),
+          hostname: S.value(s && s.hostname),
+          localPort: String((s && s.localPort) ?? 5181),
+          apiPort: String((s && s.apiPort) ?? 10961),
+        })),
       }
     }
 
@@ -451,6 +457,24 @@ window.__ModuleLoader__.load({
         finally { setBusy('') }
       }, [scope, draft, value])
 
+      const saveRemoteTests = react.useCallback(async () => {
+        const rows = Array.isArray(draft.remoteTests) ? draft.remoteTests : []
+        const cleaned = []
+        for (const r of rows) {
+          const hostname = String(r.hostname || '').trim().toLowerCase()
+          const localPort = Number(r.localPort)
+          const apiPort = Number(r.apiPort || 10961)
+          if (!hostname) { setNote('测试服务的公网域名不能为空'); return }
+          if (!Number.isInteger(localPort) || localPort < 1 || localPort > 65535) { setNote('测试服务的本地端口需为 1-65535 整数'); return }
+          if (!Number.isInteger(apiPort) || apiPort < 1 || apiPort > 65535) { setNote('接口端口需为 1-65535 整数'); return }
+          cleaned.push({ name: String(r.name || '').trim(), hostname, localPort, apiPort })
+        }
+        try {
+          const ok = await scope.mutate([{ op: 'set', path: ['remoteTestServices'], value: cleaned }])
+          setNote(ok ? '远程测试服务已保存，本地端口即时生效' : '保存失败，请检查配置')
+        } catch (error) { setNote(error instanceof Error ? error.message : String(error)) }
+      }, [scope, draft.remoteTests])
+
       const clearRemoteToken = react.useCallback(async () => {
         try {
           await scope.mutate([{ op: 'unset', path: ['remoteTunnelToken'] }])
@@ -663,6 +687,23 @@ window.__ModuleLoader__.load({
               h(Button, { size: 'sm', variant: 'ghost', onClick: () => deleteKey(index) }, '删除'),
             ),
             h('ul', { className: 'dshCM_paths' }, (Array.isArray(k.paths) ? k.paths : []).map((p, i) => h('li', { className: 'dshCM_path', key: i }, p))),
+          )),
+        ),
+
+        h('section', { className: 'dshCM_section', 'aria-label': '远程测试服务' },
+          sectionHead('远程测试服务', '把公网域名映射到本机任意本地端口（供 dot 云电脑远程测试）。修改本地端口后点保存立即生效，无需重启代理。',
+            h(Button, { size: 'sm', variant: 'ghost', onClick: () => setDraft({ ...draft, remoteTests: [...(draft.remoteTests || []), { name: '', hostname: '', localPort: '5174', apiPort: '10961' }] }) }, '新增测试服务'),
+            h(Button, { size: 'sm', onClick: saveRemoteTests, disabled: busy !== '' }, '保存测试服务'),
+          ),
+          (draft.remoteTests || []).length === 0 ? h('p', { className: 'dshCM_hint' }, '尚未配置远程测试服务。配置公网域名、本地端口（页面服务）与接口端口（/api 后端）后保存即可使用。') : null,
+          (draft.remoteTests || []).map((r, idx) => h('div', { className: 'dshCM_grid', key: idx },
+            h('label', { className: 'dshCM_hint' }, '名称', h('input', { className: 'dshCM_input', value: r.name, placeholder: 'company', onChange: e => { const next = draft.remoteTests.slice(); next[idx] = { ...r, name: e.target.value }; setDraft({ ...draft, remoteTests: next }) } })),
+            h('label', { className: 'dshCM_hint' }, '公网域名', h('input', { className: 'dshCM_input', value: r.hostname, placeholder: 'remote-test-home.example.com', onChange: e => { const next = draft.remoteTests.slice(); next[idx] = { ...r, hostname: e.target.value }; setDraft({ ...draft, remoteTests: next }) } })),
+            h('label', { className: 'dshCM_hint' }, '本地端口', h('input', { className: 'dshCM_input', inputMode: 'numeric', value: r.localPort, placeholder: '5182', onChange: e => { const next = draft.remoteTests.slice(); next[idx] = { ...r, localPort: e.target.value }; setDraft({ ...draft, remoteTests: next }) } })),
+            h('label', { className: 'dshCM_hint' }, '接口端口（/api）', h('input', { className: 'dshCM_input', inputMode: 'numeric', value: r.apiPort, placeholder: '10961', onChange: e => { const next = draft.remoteTests.slice(); next[idx] = { ...r, apiPort: e.target.value }; setDraft({ ...draft, remoteTests: next }) } })),
+            h('div', { className: 'dshCM_actions' },
+              h(Button, { size: 'sm', variant: 'ghost', onClick: () => setDraft({ ...draft, remoteTests: draft.remoteTests.filter((_, i) => i !== idx) }) }, '移除该项'),
+            ),
           )),
         ),
 

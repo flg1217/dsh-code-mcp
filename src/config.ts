@@ -25,7 +25,22 @@ export interface McpKeyInput {
   allowWorktrees?: boolean
 }
 
+export interface RemoteTestServiceInput {
+  name?: string
+  hostname: string
+  localPort: number
+  apiPort?: number
+}
+
+export interface RemoteTestServiceResolved {
+  name: string
+  hostname: string
+  localPort: number
+  apiPort: number
+}
+
 export interface ConfigInput {
+  remoteTestServices?: RemoteTestServiceInput[]
   enabled?: boolean
   autoStart?: boolean
   host?: string
@@ -47,6 +62,7 @@ export interface ConfigInput {
 }
 
 export interface Config {
+  remoteTestServices: Volatile<RemoteTestServiceInput[]>
   enabled: Volatile<boolean>
   autoStart: Volatile<boolean>
   host: Volatile<string>
@@ -68,6 +84,12 @@ export interface Config {
 }
 
 export const Config: z<ConfigInput, Config> = z.object({
+  remoteTestServices: z.array(z.object({
+    name: z.string().default(''),
+    hostname: z.string().default(''),
+    localPort: z.natural().min(1).max(65535).default(5181),
+    apiPort: z.natural().min(1).max(65535).default(10961),
+  })).default([]).description('远程测试服务：公网域名映射到本地端口（面板修改本地端口保存后即时生效）').volatile(),
   enabled: z.boolean().default(true).description('启用 code-mcp 插件').volatile(),
   autoStart: z.boolean().default(true).description('DSH 启动时自动运行 code-mcp 服务').volatile(),
   host: z.string().default('127.0.0.1').description('MCP 监听地址（远程访问需改为 0.0.0.0 并配置 publicBase）').volatile(),
@@ -105,6 +127,7 @@ export interface ResolvedKey {
 }
 
 export interface ResolvedConfig {
+  remoteTestServices: RemoteTestServiceResolved[]
   enabled: boolean
   autoStart: boolean
   host: string
@@ -178,7 +201,22 @@ export function readConfig(config: Config): ResolvedConfig {
       : (token.length >= 4 ? token.slice(-4) : '')
     keys.push({ id, name, token, hint, paths, allowWorktrees: raw.allowWorktrees !== false })
   }
+  const remoteTestServices: RemoteTestServiceResolved[] = []
+  for (const raw of (config.remoteTestServices.get() ?? [])) {
+    if (raw === null || typeof raw !== 'object') continue
+    const hostname = typeof raw.hostname === 'string' ? raw.hostname.trim().toLowerCase() : ''
+    const localPort = Number(raw.localPort)
+    const apiPort = Number(raw.apiPort ?? 10961)
+    if (!hostname || !Number.isInteger(localPort) || localPort < 1 || localPort > 65535) continue
+    remoteTestServices.push({
+      name: typeof raw.name === 'string' && raw.name.trim() !== '' ? raw.name.trim() : hostname,
+      hostname,
+      localPort,
+      apiPort: Number.isInteger(apiPort) && apiPort >= 1 && apiPort <= 65535 ? apiPort : 10961,
+    })
+  }
   return {
+    remoteTestServices,
     enabled: config.enabled.get(),
     autoStart: config.autoStart.get(),
     host,
