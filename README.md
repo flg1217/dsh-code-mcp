@@ -113,10 +113,10 @@ pnpm test                          # 含 config / model-catalog / remote-access 
 
 DSH 子代理链路通过实际 `spawn_agent` / `wait_agent` / `send_message` / `followup_task` 调用验证：会话会出现在 DSH 会话列表，并记录所选 `provider` / `model` / `reasoningEffort`；运行中调用 `send_message` 会进入当前轮的下一步并由模型直接处理。
 
-## 远程测试服务配置（插件扩展：在 DSH 面板映射本地端口供 dot 云电脑并行访问）
+## 远程测试服务配置（插件扩展：通过本地反向代理映射开发端口供远程浏览器访问）
 
-为避免占用本机 GPU/CPU 或并发浏览器撞车，可将任意公网域名映射到本机任意本地端口（静态站点或前端开发端口），供远端 dot 云电脑浏览器直接访问：
+可将任意域名映射到本机任意本地端口（静态站点或前端开发端口），供远程浏览器直接访问本机测试页面：
 
 - **DSH 设置面板配置**：在插件卡片「Code MCP」的「远程测试服务」区可直接编辑每条服务的名称、`hostname`（本机隧道的域名）、`localPort`（本机页面/前端端口）与 `apiPort`（`/api` 后端端口，默认 `10961`），保存到 `remoteTestServices` 后写入运行时快照 `code-mcp-config.json`，代理按 mtime 热加载，改本地端口无需重启代理。
-- **通用纯反向代理（各电脑各用各的隧道）**：`runtime/remote_test_proxy.py` 只是一个普通的 HTTP 反向代理，代码不绑定公司/家里或具体项目。每台电脑启动它（示例：`python runtime/remote_test_proxy.py --config <stateDir>/code-mcp-config.json --host 127.0.0.1 --port 8935`），并把本机隧道 Public Hostname 指向 `http://host.docker.internal:8935`（或本机 IP 的 `8935`），云主机即可访问本机页面测试。
+- **通用纯反向代理（各实例独立配置隧道）**：`runtime/remote_test_proxy.py` 是一个普通的 HTTP 反向代理。每台主机按自身配置启动它（示例：`python runtime/remote_test_proxy.py --config <stateDir>/code-mcp-config.json --host 127.0.0.1 --port 8935`），并把对应隧道的 Public Hostname 指向 `http://host.docker.internal:8935`（或本机 IP 的 `8935`），远程客户端即可访问该主机的本地页面进行测试。
 - **免密钥、正常登录**：代理只服务已配置的 `hostname`（未登记域名返回 404），按请求 Host 把页面流量转到 `http://127.0.0.1:<localPort>`、`/api` 与 `/socket.io` 转到 `http://127.0.0.1:<apiPort>`；**不使用也不校验 MCP 密钥 / `access_key`**，打开干净网址直接进平台正常登录页，用测试账号正常登录，应用自身的 Cookie 原样透传。
