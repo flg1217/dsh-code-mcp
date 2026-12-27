@@ -117,9 +117,6 @@ DSH 子代理链路通过实际 `spawn_agent` / `wait_agent` / `send_message` / 
 
 为避免占用本机 GPU/CPU 或并发浏览器撞车，可将任意公网域名映射到本机任意本地端口（静态站点或前端开发端口），供远端 dot 云电脑浏览器直接访问：
 
-- **DSH 设置面板配置（推荐）**：在插件卡片「Code MCP」的「远程测试服务」区可直接编辑每条服务的名称、公网域名、`本地端口`（页面/前端实例端口）与`接口端口`（`/api` 和 `/socket.io` 转发目标端口，默认 `10961`），点「保存测试服务」即持久化到 `remoteTestServices`。
-- **热生效机制**：`service-manager` 把 `remoteTestServices` 写入运行时快照 `code-mcp-config.json`；扩展代理热读该文件（按 mtime 检查），所以面板改本地端口保存后代理**无需重启**即可生效。
-- 扩展代理组件：`runtime/remote_test_proxy.py`（纯 Python 标准库，独立进程默认监听 `127.0.0.1:8935`，不在局域网直接暴露；本地未热加载到面板配置时也可读取同目录 `remote-test-services.json` 作为后备）。启动方式示例：`python runtime/remote_test_proxy.py --config <stateDir>/code-mcp-config.json --port 8935`。
-- 每个公网 `hostname` 需对应的 Cloudflare 隧道 Public Hostname 指向 `http://host.docker.internal:8935`（绕过 8942 远程反代的 `/mcp` 路径白名单）。代理按请求 `Host` 头把页面流量转发到 `http://127.0.0.1:<localPort>`，把 `/api`、`/socket.io` 请求转发到 `http://127.0.0.1:<apiPort>`。
-- 鉴权复用插件 `code-mcp-config.json` 的 `keys` 静态访问密钥：支持 `Authorization: Bearer`，或浏览器首次以 `?access_key=<key>` 打开换取 HttpOnly 会话 Cookie 并 302 到干净 URL（Cookie host-only 且只存随机 sid，不同测试子域名互不透传；代理重启后重开带参 URL 一次即可换新会话）。无有效密钥一律 401；代理会话 Cookie 不转发给后端应用。
-- 若隧道后端是开发页面，建议先 `vite build` 出静态快照并用轻量静态 HTTP 服务（SPA 回退到 `index.html`）承载本地端口，避免 Vite dev 数千个零散模块经隧道慢加载；打包后的 hash 资源可正常走浏览器缓存。
+- **DSH 设置面板配置**：在插件卡片「Code MCP」的「远程测试服务」区可直接编辑每条服务的名称、`hostname`（本机隧道的域名）、`localPort`（本机页面/前端端口）与 `apiPort`（`/api` 后端端口，默认 `10961`），保存到 `remoteTestServices` 后写入运行时快照 `code-mcp-config.json`，代理按 mtime 热加载，改本地端口无需重启代理。
+- **通用纯反向代理（各电脑各用各的隧道）**：`runtime/remote_test_proxy.py` 只是一个普通的 HTTP 反向代理，代码不绑定公司/家里或具体项目。每台电脑启动它（示例：`python runtime/remote_test_proxy.py --config <stateDir>/code-mcp-config.json --host 127.0.0.1 --port 8935`），并把本机隧道 Public Hostname 指向 `http://host.docker.internal:8935`（或本机 IP 的 `8935`），云主机即可访问本机页面测试。
+- **免密钥、正常登录**：代理只服务已配置的 `hostname`（未登记域名返回 404），按请求 Host 把页面流量转到 `http://127.0.0.1:<localPort>`、`/api` 与 `/socket.io` 转到 `http://127.0.0.1:<apiPort>`；**不使用也不校验 MCP 密钥 / `access_key`**，打开干净网址直接进平台正常登录页，用测试账号正常登录，应用自身的 Cookie 原样透传。

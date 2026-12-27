@@ -4,7 +4,7 @@
 - 配置文件：<插件 stateDir>/remote-test-services.json（默认与 code-mcp-config.json 同目录），按 mtime 热重载。
   格式：{"services": [{"name": "company", "hostname": "...", "targetUrl": "http://127.0.0.1:5181", "apiTargetUrl": "http://127.0.0.1:10961"}]}
 - 鉴权：复用 code-mcp-config.json 中 keys 的静态 MCP 访问密钥（每次热读，不打印密钥）。
-  支持 Authorization: Bearer <key>，或浏览器首次以 ?access_key=<key> 访问换取 HttpOnly 会话 Cookie 后 302 到干净 URL。
+  通用本地端口映射代理：仅服务已配置的 hostname，直接转发页面/API 流量，由应用自身登录页与测试账号完成登录鉴权，无需 access_key。
   Cookie 为 host-only 且不含明文密钥（随机 sid），不同测试子域名互不相同、互不透传。无有效凭据一律 401。
 - 监听 127.0.0.1（默认 8935），不在局域网直接暴露；由 Cloudflare Tunnel 的 Public Hostname 指向本端口。
 """
@@ -146,7 +146,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
     def _handle(self) -> None:
         url = urlparse(self.path)
         path = url.path or "/"
-        if path == "/__remote_test_health":
+        if path == "/__remote_test_health" and self.client_address and self.client_address[0] == "127.0.0.1":
             return self._json(200, {"ok": True, "services": [s.get("name") for s in self.state.services()]})
 
         host_header = (self.headers.get("Host") or "").split(":")[0].lower()
@@ -159,21 +159,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if svc is None:
             return self._json(404, {"error": "unknown remote test hostname"})
 
-        query = parse_qs(url.query, keep_blank_values=True)
-        cookies = http.cookies.SimpleCookie(self.headers.get("Cookie") or "")
-        ok, new_sid = self._authorized(query, cookies)
-        if not ok:
-            return self._json(401, {"error": "invalid_token"}, [("WWW-Authenticate", "Bearer")])
-        if new_sid is not None:
-            # 302 到去掉 access_key 的干净 URL，并种下 HttpOnly 会话 Cookie
-            rest = [f"{k}={v}" for k in query if k != "access_key" for v in query[k]]
-            clean_path = path + (("?" + "&".join(rest)) if rest else "")
-            cookie_val = f"{SESSION_COOKIE}={new_sid}; Path=/; HttpOnly; SameSite=Lax"
-            raw = b""
-            self._raw(302, raw, "text/plain; charset=utf-8", [("Location", clean_path), ("Set-Cookie", cookie_val)])
-            self._log(302, path)
-            return
-
+        # 测试服务直接放行：仅限定已配置域名，不再叠加 MCP access_key/Cookie；
+        # 登录鉴权完全交给平台自己的登录页与后端接口（测试账号正常登录）。
         is_api = path == "/api" or path.startswith("/api/") or path.startswith("/socket.io")
         if not is_api and svc.get("staticDir"):
             return self._serve_static(Path(str(svc["staticDir"])).resolve(), path)
@@ -188,7 +175,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
         fwd_headers: dict[str, str] = {}
         for k, v in self.headers.items():
             lk = k.lower()
-            if lk in HOP_HEADERS or lk in ("cookie", "origin", "referer", "accept-encoding"):
+            # Cookie 为应用自身会话所用，原样透传；不叠加任何代理层鉴权 Cookie
+            if lk in HOP_HEADERS or lk in ("origin", "referer", "accept-encoding"):
                 continue
             fwd_headers[k] = v
         fwd_headers["Host"] = turl.netloc
@@ -198,10 +186,6 @@ class ProxyHandler(BaseHTTPRequestHandler):
             public_origin = f"{self.headers.get('X-Forwarded-Proto', 'http')}://{self.headers.get('Host', '')}"
             fwd_headers["Referer"] = target_base + ref[len(public_origin):] if ref.startswith(public_origin) else target_base + "/"
         fwd_headers["Sec-Fetch-Site"] = "same-origin"
-        # 不转发我们自己的会话 Cookie 给后端应用；保留用户应用自己的 Cookie
-        cookie_items = [f"{c.key}={c.value}" for c in cookies.values() if c.key != SESSION_COOKIE]
-        if cookie_items:
-            fwd_headers["Cookie"] = "; ".join(cookie_items)
         if body is not None:
             fwd_headers["Content-Length"] = str(len(body))
 
