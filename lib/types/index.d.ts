@@ -11,7 +11,7 @@ export declare const name = "code-mcp";
 export { CODE_MCP_NAMESPACE, Config, readConfig } from './config.js';
 export type { Config as CodeMcpConfig, ConfigInput, McpKeyInput, ResolvedConfig, ResolvedKey } from './config.js';
 export { DshAgentBridge } from './dsh-agent-bridge.js';
-export type { AgentSummary, DshBridgeInfo } from './dsh-agent-bridge.js';
+export type { AgentSummary, DshBridgeInfo, SchedulerSessionSummary } from './dsh-agent-bridge.js';
 export { ModelCatalog } from './model-catalog.js';
 export { RemoteAccessManager, listLanAddresses } from './remote-access.js';
 export type { LanAddress, RemoteStatus, TunnelStatus } from './remote-access.js';

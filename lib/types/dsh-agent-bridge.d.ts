@@ -8,7 +8,7 @@
  * model and reasoning effort) instead of a Codex app-server thread.
  */
 import type { Context } from '@deepseek-ai/cordis';
-import { type ResolvedConfig } from './config.js';
+import { type ResolvedConfig, type ResolvedKey } from './config.js';
 export interface AgentSummary {
     agentId: string;
     taskName: string;
@@ -28,6 +28,12 @@ export interface AgentSummary {
 export interface DshBridgeInfo {
     url: string;
     token: string;
+}
+export interface SchedulerSessionSummary {
+    sessionId: string;
+    title: string;
+    updatedAt: number;
+    running: boolean;
 }
 export declare class DshAgentBridge {
     private readonly ctx;
@@ -56,6 +62,21 @@ export declare class DshAgentBridge {
     private rememberDedup;
     private handleAction;
     private requireText;
+    /** Deliver direct user-facing feedback through the key's configured DSH scheduler main session (the user conversation). */
+    private sendToolCallFeedback;
+    private archivedSessionIds;
+    /** List selectable DSH scheduler sessions whose cwd is inside this key's allowed directories. */
+    listSchedulerSessions(paths: readonly string[], allowWorktrees: boolean): Promise<SchedulerSessionSummary[]>;
+    /** Validate that a scheduler session is still selectable inside the key's current directory scope. */
+    validateSchedulerSession(sessionId: string, paths: readonly string[], allowWorktrees: boolean): Promise<{
+        ok: boolean;
+        error?: string;
+    }>;
+    validateKeySchedulerSession(key: Pick<ResolvedKey, 'schedulerSessionId' | 'paths' | 'allowWorktrees'>): Promise<{
+        ok: boolean;
+        error?: string;
+    }>;
+    private resolveSchedulerAgent;
     private resolveRoot;
     private modelSelectionOf;
     private spawnAgent;

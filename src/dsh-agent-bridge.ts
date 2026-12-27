@@ -18,7 +18,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionStore } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-title'
-import { buildRootEntries, type ResolvedConfig } from './config.js'
+import { allowedSessionRoots, buildRootEntries, isPathInAllowedRoots, type ResolvedConfig, type ResolvedKey } from './config.js'
 import { appendCodeMcpRecord, type CodeMcpRecord } from './session-projection.js'
 
 export interface AgentSummary {
@@ -43,9 +43,32 @@ export interface DshBridgeInfo {
   token: string
 }
 
+export interface SchedulerSessionSummary {
+  sessionId: string
+  title: string
+  updatedAt: number
+  running: boolean
+}
+
+interface SessionSummaryLike {
+  sessionId?: unknown
+  updatedAt?: unknown
+  running?: unknown
+  blank?: unknown
+  origin?: unknown
+  cwd?: unknown
+  formatStatus?: unknown
+  projections?: { values?: { title?: unknown } }
+}
+
 interface SessionControllerLike {
   create?: (request: { workspaceId?: string; cwd?: string }) => Promise<{ sessionId: SessionId }>
   resolveAgent?: (sessionId: SessionId) => Promise<{ agent?: unknown; error?: unknown }>
+  list?: (request: { cursor?: string }, signal: AbortSignal) => Promise<{ items?: readonly SessionSummaryLike[] }>
+}
+
+interface SessionQueryLike {
+  readTitle?: (sessionId: SessionId, signal?: AbortSignal) => Promise<{ title?: unknown } | undefined>
 }
 
 interface AgentRegistryLike {
@@ -59,6 +82,7 @@ interface WorkspaceLike {
 interface WorkspaceRegistryLike {
   resolveByPath?: (path: string) => Promise<WorkspaceLike | undefined>
   create?: (path: string, title?: string) => Promise<WorkspaceLike>
+  archivedSessionIds?: readonly string[]
 }
 
 interface SessionTitleLike {
@@ -362,6 +386,7 @@ export class DshAgentBridge {
       case 'parent_message': return this.addParentMessage(callerId, args)
       case 'list_parent_messages': return this.listParentMessages(callerId, args)
       case 'ack_parent_messages': return this.ackParentMessages(callerId, args)
+      case 'tool_call_feedback': return await this.sendToolCallFeedback(callerId, args)
       default: throw new Error(`未知 agent 动作：${action}`)
     }
   }
@@ -369,6 +394,126 @@ export class DshAgentBridge {
   private requireText(value: unknown, name: string, maxLen: number): string {
     if (typeof value !== 'string' || value.trim() === '') throw new Error(`${name} 不能为空`)
     return value.trim().slice(0, maxLen)
+  }
+
+  /** Deliver direct user-facing feedback through the key's configured DSH scheduler main session (the user conversation). */
+  private async sendToolCallFeedback(callerId: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+    const scope = this.requireScope()
+    const schedulerSessionId = this.requireText(args.scheduler_session_id, 'scheduler_session_id', 200)
+    const message = this.requireText(args.message, 'message', 20000)
+    const keyName = typeof args.key_name === 'string' ? args.key_name.trim().slice(0, 100) : ''
+    const keyId = typeof args.key_id === 'string' ? args.key_id.trim().slice(0, 100) : ''
+    const keyLabel = keyName !== ''
+      ? `密钥「${keyName}」${keyId !== '' ? `（${keyId}）` : ''}`
+      : (keyId !== '' ? `密钥 ${keyId}` : '访问密钥')
+    const key = this.readConfig().keys.find(item => item.id === keyId)
+    if (key === undefined) throw new Error('工具调用反馈的来源密钥不存在或已失效')
+    if (key.schedulerSessionId !== schedulerSessionId) throw new Error('DSH 调度主代理会话与当前密钥配置不一致')
+    const allowed = await this.validateSchedulerSession(schedulerSessionId, key.paths, key.allowWorktrees)
+    if (!allowed.ok) throw new Error(allowed.error ?? 'DSH 调度主代理会话不可用或不在当前密钥允许的目录范围内')
+    const agent = await this.resolveSchedulerAgent(scope, schedulerSessionId)
+    const feedback = createUserMessage({
+      content: [{ type: 'text', text: `[Code MCP 工具调用反馈]\n${keyLabel} · 来源会话：${callerId}\n\n${message}` }],
+      source: { kind: 'user' },
+    })
+    try {
+      agent.steer(feedback)
+    } catch (error) {
+      throw new Error(`工具调用反馈投递失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+    return {
+      delivered: true,
+      scheduler_session_id: schedulerSessionId,
+      message_id: String(feedback.id),
+      delivery: 'steer',
+    }
+  }
+
+  private archivedSessionIds(scope: Context): Set<string> {
+    const registry = scope.get('workspaceRegistry') as WorkspaceRegistryLike | undefined
+    const ids = Array.isArray(registry?.archivedSessionIds) ? registry.archivedSessionIds : []
+    return new Set(ids.map(String))
+  }
+
+  /** List selectable DSH scheduler sessions whose cwd is inside this key's allowed directories. */
+  async listSchedulerSessions(paths: readonly string[], allowWorktrees: boolean): Promise<SchedulerSessionSummary[]> {
+    const scope = this.requireScope()
+    const roots = allowedSessionRoots(paths, allowWorktrees)
+    if (roots.length === 0) return []
+    const controller = scope.get('sessionController') as SessionControllerLike | undefined
+    if (controller?.list === undefined) throw new Error('DSH 会话列表服务不可用')
+    const result = await controller.list({}, AbortSignal.timeout(10_000))
+    const query = scope.get('sessionQuery') as SessionQueryLike | undefined
+    const archived = this.archivedSessionIds(scope)
+    const sessions: SchedulerSessionSummary[] = []
+    for (const item of Array.isArray(result?.items) ? result.items : []) {
+      if (item === null || typeof item !== 'object') continue
+      const sessionId = typeof item.sessionId === 'string' ? item.sessionId : ''
+      if (sessionId === '' || archived.has(sessionId)) continue
+      if (item.blank === true || item.origin === 'subagent' || item.origin === 'side') continue
+      if (item.formatStatus === 'migration-required') continue
+      if (!isPathInAllowedRoots(typeof item.cwd === 'string' ? item.cwd : undefined, roots)) continue
+      const rawTitle = item.projections?.values?.title
+      let title = typeof rawTitle === 'string' && rawTitle.trim() !== '' ? rawTitle.trim() : ''
+      if (title === '' && query?.readTitle !== undefined) {
+        try {
+          const snapshot = await query.readTitle(item.sessionId as SessionId)
+          if (typeof snapshot?.title === 'string' && snapshot.title.trim() !== '') title = snapshot.title.trim()
+        } catch { /* keep the fallback title when this session's log cannot be read */ }
+      }
+      sessions.push({
+        sessionId,
+        title: title === '' ? '未命名会话' : title,
+        updatedAt: typeof item.updatedAt === 'number' && Number.isFinite(item.updatedAt) ? item.updatedAt : 0,
+        running: item.running === true,
+      })
+    }
+    sessions.sort((left, right) => right.updatedAt - left.updatedAt)
+    return sessions
+  }
+
+  /** Validate that a scheduler session is still selectable inside the key's current directory scope. */
+  async validateSchedulerSession(sessionId: string, paths: readonly string[], allowWorktrees: boolean): Promise<{ ok: boolean; error?: string }> {
+    const target = sessionId.trim()
+    if (target === '') return { ok: false, error: '未配置 DSH 调度主代理会话' }
+    const sessions = await this.listSchedulerSessions(paths, allowWorktrees)
+    if (!sessions.some(session => session.sessionId === target)) {
+      return { ok: false, error: `DSH 调度主代理会话不可用或不在当前密钥允许的目录范围内：${target}` }
+    }
+    return { ok: true }
+  }
+
+  async validateKeySchedulerSession(
+    key: Pick<ResolvedKey, 'schedulerSessionId' | 'paths' | 'allowWorktrees'>,
+  ): Promise<{ ok: boolean; error?: string }> {
+    if (key.schedulerSessionId.trim() === '') return { ok: true }
+    return await this.validateSchedulerSession(key.schedulerSessionId, key.paths, key.allowWorktrees)
+  }
+
+  private async resolveSchedulerAgent(scope: Context, sessionId: string): Promise<Agent> {
+    const agents = scope.get('agents') as AgentRegistryLike | undefined
+    const live = agents?.get?.(sessionId as SessionId)
+    if (live !== undefined) return live
+    const controller = scope.get('sessionController') as SessionControllerLike | undefined
+    if (controller?.resolveAgent === undefined) throw new Error('DSH 会话服务不可用，无法投递工具调用反馈')
+    let resolved: { agent?: unknown; error?: unknown }
+    try {
+      resolved = await controller.resolveAgent(sessionId as SessionId)
+    } catch (error) {
+      throw new Error(`无法打开 DSH 调度主代理会话（${sessionId}）：${error instanceof Error ? error.message : String(error)}`)
+    }
+    if (resolved?.error !== undefined && resolved.error !== null) {
+      const failure = resolved.error
+      const detail = failure instanceof Error
+        ? failure.message
+        : (failure !== null && typeof failure === 'object' && typeof (failure as { message?: unknown }).message === 'string'
+          ? (failure as { message: string }).message
+          : String(failure))
+      throw new Error(`DSH 调度主代理会话不可用（${sessionId}）：${detail}`)
+    }
+    const resumed = resolved?.agent ?? agents?.get?.(sessionId as SessionId)
+    if (resumed === undefined || resumed === null) throw new Error(`找不到 DSH 调度主代理会话：${sessionId}`)
+    return resumed as Agent
   }
 
   private resolveRoot(config: ResolvedConfig, raw: unknown): { name: string; path: string } {

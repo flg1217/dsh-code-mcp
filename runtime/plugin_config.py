@@ -61,8 +61,43 @@ def _norm_key(path: Path) -> str:
     return os.path.normcase(str(path))
 
 
-def _discover_worktrees(path: Path) -> list[Path]:
-    """Same-parent `<boundDirName>_*` Git worktrees (legacy code-mcp convention)."""
+def _read_first_line(path: Path) -> str | None:
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as handle:
+            return handle.readline().strip()
+    except OSError:
+        return None
+
+
+def _is_git_worktree(path: Path) -> bool:
+    """A linked Git worktree has a `.git` file pointing at a worktrees admin dir."""
+    marker = path / ".git"
+    try:
+        if not marker.is_file():
+            return False
+    except OSError:
+        return False
+    line = _read_first_line(marker)
+    if not line or not line.lower().startswith("gitdir:"):
+        return False
+    raw = line.split(":", 1)[1].strip()
+    if not raw:
+        return False
+    try:
+        gitdir = (Path(raw) if Path(raw).is_absolute() else path / raw).resolve()
+        if not gitdir.is_dir():
+            return False
+        back = _read_first_line(gitdir / "gitdir")
+        if not back:
+            return False
+        back_path = (Path(back) if Path(back).is_absolute() else gitdir / back).resolve()
+        return _norm_key(back_path) == _norm_key(marker.resolve())
+    except OSError:
+        return False
+
+
+def discover_worktrees(path: Path) -> list[Path]:
+    """Normative same-parent `<boundDirName>_<Name>` linked Git worktrees only."""
     if not path.is_dir():
         return []
     prefix = path.name + "_"
@@ -74,9 +109,15 @@ def _discover_worktrees(path: Path) -> list[Path]:
     for item in items:
         if not item.name.startswith(prefix):
             continue
-        if not item.is_dir():
+        suffix = item.name[len(prefix):]
+        if not suffix or suffix != suffix.strip() or suffix in {".", ".."}:
             continue
-        if not (item / ".git").exists():
+        try:
+            if not item.is_dir():
+                continue
+        except OSError:
+            continue
+        if not _is_git_worktree(item):
             continue
         found.append(item.resolve())
     return found
@@ -109,7 +150,7 @@ def _ordered_paths(config: dict) -> list[str]:
             resolved = _resolve_dir(raw)
             if resolved is None:
                 continue
-            ordered.extend(str(worktree) for worktree in _discover_worktrees(resolved))
+            ordered.extend(str(worktree) for worktree in discover_worktrees(resolved))
     return ordered
 
 
@@ -187,7 +228,7 @@ def build_key_policy(config: dict, roots: dict[str, Path]) -> dict[str, dict]:
                 resolved = _resolve_dir(raw)
                 if resolved is None:
                     continue
-                for worktree in _discover_worktrees(resolved):
+                for worktree in discover_worktrees(resolved):
                     alias = name_by_norm.get(_norm_key(worktree))
                     if alias is None or alias in aliases:
                         continue
@@ -202,8 +243,16 @@ def build_key_policy(config: dict, roots: dict[str, Path]) -> dict[str, dict]:
             "name": str(item.get("name") or f"Key {index + 1}"),
             "roots": aliases,
             "paths": absolute_paths,
+            "schedulerSessionId": item.get("schedulerSessionId").strip()
+            if isinstance(item.get("schedulerSessionId"), str) else "",
         }
     return policy
+
+
+def build_runtime_state(config: dict, legacy_base: Path | None = None) -> tuple[Path, dict[str, Path], dict[str, dict]]:
+    """Build fresh roots and key policy from the current disk state (no cross-request cache)."""
+    base_root, roots = build_roots(config, legacy_base)
+    return base_root, roots, build_key_policy(config, roots)
 
 
 # --------------------------------------------------------------------------- #

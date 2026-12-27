@@ -6,7 +6,7 @@
  * tools are handled by DshAgentBridge inside the DSH host process.
  */
 import type { Context } from '@deepseek-ai/cordis';
-import { type ResolvedConfig } from './config.js';
+import { type ResolvedConfig, type ResolvedKey } from './config.js';
 import type { AgentSummary, DshBridgeInfo } from './dsh-agent-bridge.js';
 import type { RemoteStatus } from './remote-access.js';
 export type { AgentSummary } from './dsh-agent-bridge.js';
@@ -68,6 +68,10 @@ export declare class CodeMcpServiceManager {
     constructor(ctx: Context, readConfig: () => ResolvedConfig, bridge?: {
         ensureStarted: () => Promise<DshBridgeInfo>;
         summaries: () => AgentSummary[];
+        validateKeySchedulerSession?: (key: Pick<ResolvedKey, "schedulerSessionId" | "paths" | "allowWorktrees">) => Promise<{
+            ok: boolean;
+            error?: string;
+        }>;
     } | undefined, remote?: (() => RemoteStatus) | undefined);
     /** Serialize config syncs so rapid settings writes restart the runtime once. */
     sync(): Promise<void>;

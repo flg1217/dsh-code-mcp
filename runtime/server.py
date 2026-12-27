@@ -71,15 +71,10 @@ ROOT = BASE_ROOT
 def _discover_roots(base: Path) -> dict[str, Path]:
     roots = {base.name: base}
     parent = base.parent
-    try:
-        siblings = list(parent.iterdir())
-    except OSError:
-        siblings = []
-    # 约定：同一父目录下 `<base>_*` 且带 .git（目录或 git worktree 文件）的兄弟目录。
-    for item in sorted(siblings, key=lambda p: p.name):
-        if (item.is_dir() and item.name.startswith(base.name + "_")
-                and item.name not in roots and (item / ".git").exists()):
-            roots[item.name] = item.resolve()
+    # 只认规范命名的同级 linked Git worktree（`.git` 文件指向 worktrees 管理目录）。
+    for item in plugin_config.discover_worktrees(base):
+        if item.name not in roots:
+            roots[item.name] = item
     extra = os.environ.get("CODE_MCP_ROOTS", "")
     for raw in re.split(r"[,;]", extra):
         name = raw.strip()
@@ -99,64 +94,71 @@ def _discover_roots(base: Path) -> dict[str, Path]:
     return roots
 
 
-if PLUGIN_CONFIG is not None:
-    BASE_ROOT, ROOTS = plugin_config.build_roots(PLUGIN_CONFIG, _LEGACY_BASE_ROOT)
-    ROOT = BASE_ROOT
-else:
-    ROOTS = _discover_roots(BASE_ROOT)
-KEY_POLICY: dict[str, dict] = (
-    plugin_config.build_key_policy(PLUGIN_CONFIG, ROOTS) if PLUGIN_CONFIG is not None else {}
-)
+def _current_root_snapshot() -> tuple[Path, dict[str, Path], dict[str, dict]]:
+    """Build fresh roots and key policy from current disk state; never cache across requests."""
+    if PLUGIN_CONFIG is not None:
+        return plugin_config.build_runtime_state(PLUGIN_CONFIG, _LEGACY_BASE_ROOT)
+    base_root = _LEGACY_BASE_ROOT
+    return base_root, _discover_roots(base_root), {}
+
+
+BASE_ROOT, ROOTS, KEY_POLICY = _current_root_snapshot()
+ROOT = BASE_ROOT
+SUBAGENT_ENABLED = (PLUGIN_CONFIG or {}).get("subagentEnabled", True) is not False
 COMMAND_SPECS, COMMAND_ERRORS, COMMAND_CONFIG_PATH = (
     plugin_config.load_command_catalog(PLUGIN_CONFIG) if PLUGIN_CONFIG is not None
     else ({}, [], None)
 )
 _ACTIVE_ROOT = contextvars.ContextVar("code_mcp_active_root", default=BASE_ROOT)
 _ACTIVE_ROOT_NAME = contextvars.ContextVar("code_mcp_active_root_name", default=BASE_ROOT.name)
+_ACTIVE_KEY_POLICY: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "code_mcp_active_key_policy", default=None)
 
 
-def _allowed_root_names(allowed: list[str] | set[str] | None) -> list[str]:
+def _allowed_root_names(allowed: list[str] | set[str] | None, roots: dict[str, Path]) -> list[str]:
     if allowed is None:
-        return list(ROOTS.keys())
+        return list(roots.keys())
     wanted = set(allowed)
-    return [name for name in ROOTS if name in wanted]
+    return [name for name in roots if name in wanted]
 
 
-def _default_root_name(allowed: list[str] | set[str] | None) -> str:
-    names = _allowed_root_names(allowed)
+def _default_root_name(allowed: list[str] | set[str] | None, base_root: Path, roots: dict[str, Path]) -> str:
+    names = _allowed_root_names(allowed, roots)
     if not names:
         raise ValueError("当前密钥未绑定可访问的文件夹路径")
-    if allowed is None and BASE_ROOT.name in names:
-        return BASE_ROOT.name
+    if allowed is None and base_root.name in names:
+        return base_root.name
     return names[0]
 
 
-def _root_name_for(value: str | None, allowed: list[str] | set[str] | None = None) -> str:
-    names = _allowed_root_names(allowed)
+def _root_name_for(value: str | None, allowed: list[str] | set[str] | None,
+                   base_root: Path, roots: dict[str, Path]) -> str:
+    names = _allowed_root_names(allowed, roots)
     if not names:
         raise ValueError("当前密钥未绑定可访问的文件夹路径")
     if value is None or not str(value).strip():
-        return _default_root_name(allowed)
+        return _default_root_name(allowed, base_root, roots)
     raw = str(value).strip()
     if raw in names:
         return raw
     path = Path(raw).resolve()
     for name in names:
-        if path == ROOTS[name]:
+        if path == roots[name]:
             return name
-    if raw in ROOTS:
+    if raw in roots:
         raise ValueError(f"当前密钥无权访问 root：{raw}；可用：{', '.join(sorted(names))}")
     raise ValueError(f"未知 root：{raw}；可用：{', '.join(sorted(names))}")
 
 
 def tool_list_roots(allowed: list[str] | set[str] | None = None) -> str:
-    names = _allowed_root_names(allowed)
+    base_root, roots, _ = _current_root_snapshot()
+    names = _allowed_root_names(allowed, roots)
     if not names:
         raise ValueError("当前密钥未绑定可访问的文件夹路径")
-    default_name = _default_root_name(allowed)
+    default_name = _default_root_name(allowed, base_root, roots)
     items = []
     for name in sorted(names):
-        path = ROOTS[name]
+        path = roots[name]
         items.append({"name": name, "path": str(path), "default": name == default_name,
                       "worktree": (path / ".git").is_file(), "git": (path / ".git").exists()})
     return json.dumps({"default": default_name, "roots": items}, ensure_ascii=False, indent=2)
@@ -436,7 +438,8 @@ def _git_runtime_env(root: Path | None = None) -> dict[str, str]:
     if raw.exists():
         return {"GIT_DIR": str(raw), "GIT_WORK_TREE": str(root)}
     parts = raw.parts
-    for name, candidate_root in ROOTS.items():
+    _, roots, _ = _current_root_snapshot()
+    for name, candidate_root in roots.items():
         if name not in parts:
             continue
         index = len(parts) - 1 - list(reversed(parts)).index(name)
@@ -508,6 +511,12 @@ AGENT_TOOL_NAMES = frozenset({
     "spawn_agent", "list_agents", "wait_agent",
     "send_message", "followup_task", "interrupt_agent",
     "get_current_session_info", "notify_parent", "list_agent_messages", "ack_agent_messages",
+    "tool_call_feedback",
+})
+SUBAGENT_TOOL_NAMES = frozenset({
+    "spawn_agent", "list_agents", "wait_agent",
+    "send_message", "followup_task", "interrupt_agent",
+    "notify_parent", "list_agent_messages", "ack_agent_messages",
 })
 TASK_LOCK = threading.Lock()
 AGENT_TASK_LOCK = threading.Lock()
@@ -853,6 +862,22 @@ def tool_interrupt_agent(agent_id: str, run_id: str, *, caller_id: str) -> str:
     return _json_text(_agent_request("interrupt_agent", args, caller_id=caller_id))
 
 
+def tool_tool_call_feedback(message: str, *, caller_id: str) -> str:
+    if not isinstance(message, str) or not message.strip():
+        raise ValueError("message 必须是非空字符串")
+    policy = _ACTIVE_KEY_POLICY.get() or {}
+    scheduler_session_id = str(policy.get("schedulerSessionId") or "").strip()
+    if not scheduler_session_id:
+        raise ValueError("没有主代理在接收：当前访问密钥未配置 DSH 调度主代理会话（schedulerSessionId）")
+    data = _agent_request("tool_call_feedback", {
+        "scheduler_session_id": scheduler_session_id,
+        "message": message.strip(),
+        "key_id": str(policy.get("id") or ""),
+        "key_name": str(policy.get("name") or ""),
+    }, caller_id=caller_id)
+    return _json_text(data)
+
+
 def tool_notify_parent(message: str, *, caller_id: str) -> str:
     raise ValueError("notify_parent 只能由宿主执行器为当前子代理注入的桥接工具调用")
 
@@ -897,8 +922,7 @@ def tool_run_npm(install: str = "", script: str = "", cwd: str = ".",
     if not install and not script:
         return "要给 install（包名）或 script（package.json 里的脚本名）其中一个。"
     payload = {"install": install} if install else {"script": script, "cwd": cwd}
-    if _ACTIVE_ROOT_NAME.get() != BASE_ROOT.name:
-        payload["root"] = _ACTIVE_ROOT_NAME.get()
+    payload["root"] = _ACTIVE_ROOT_NAME.get()
     result = _host_task("npm", payload, wait_seconds, caller_id)
     if result.get("state") in ("queued", "running"):
         return _pending_host_task(result)
@@ -918,8 +942,7 @@ def tool_docker_ops(op: str, service: str = "", container: str = "", tail: int =
                "command": command or [], "timeout": timeout, "name": name, "image": image,
                "env": env or [], "ports": ports or [], "volumes": volumes or [],
                "network": network, "auto_remove": auto_remove}
-    if _ACTIVE_ROOT_NAME.get() != BASE_ROOT.name:
-        payload["root"] = _ACTIVE_ROOT_NAME.get()
+    payload["root"] = _ACTIVE_ROOT_NAME.get()
     result = _host_task("docker", payload, wait_seconds, caller_id)
     if result.get("state") in ("queued", "running"):
         return _pending_host_task(result)
@@ -939,22 +962,22 @@ def tool_run_command(command_id: str, params: dict | None = None, root: str | No
     if spec is None:
         detail = "；".join(COMMAND_ERRORS) if COMMAND_ERRORS else "请先用 list_commands 查看可用命令"
         raise ValueError(f"未知扩展命令：{command_id or '(空)'}；{detail}")
+    base_root, roots, _ = _current_root_snapshot()
     fixed_root = str(spec.get("root") or "").strip()
     if fixed_root:
-        if root and _root_name_for(root, allowed_roots) != fixed_root:
+        if root and _root_name_for(root, allowed_roots, base_root, roots) != fixed_root:
             raise ValueError(f"命令 {command_id} 固定使用 root={fixed_root}")
         if allowed_roots is not None and fixed_root not in set(allowed_roots):
             raise ValueError(f"当前密钥无权访问命令 {command_id} 的 root={fixed_root}")
         target_root = fixed_root
     else:
-        target_root = _root_name_for(root, allowed_roots)
-    if target_root not in ROOTS:
+        target_root = _root_name_for(root, allowed_roots, base_root, roots)
+    if target_root not in roots:
         raise ValueError(f"未知 root：{target_root}")
     validated = plugin_config.validate_command_params(spec, params or {})
     payload = {"command": command_id, "params": validated}
-    if target_root != BASE_ROOT.name:
-        payload["root"] = target_root
-    root_token = _ACTIVE_ROOT.set(ROOTS[target_root])
+    payload["root"] = target_root
+    root_token = _ACTIVE_ROOT.set(roots[target_root])
     name_token = _ACTIVE_ROOT_NAME.set(target_root)
     try:
         result = _host_task("command", payload, wait_seconds, caller_id)
@@ -978,8 +1001,7 @@ def tool_screenshot(url: str, actions: list | None = None, wait_ms: int = 1500,
     payload = {"url": url, "actions": actions or [], "wait_ms": wait_ms,
                "mobile": mobile, "width": width, "height": height,
                "snapshot": snapshot, "js": js, "build_script": build_script, "cwd": cwd}
-    if _ACTIVE_ROOT_NAME.get() != BASE_ROOT.name:
-        payload["root"] = _ACTIVE_ROOT_NAME.get()
+    payload["root"] = _ACTIVE_ROOT_NAME.get()
     result = _host_task("screenshot", payload, wait_seconds, caller_id)
     if result.get("state") in ("queued", "running"):
         return _pending_host_task(result)
@@ -1410,6 +1432,22 @@ TOOLS = [
         },
     },
     {
+        "name": "tool_call_feedback",
+        "description": (
+            "直接向用户反馈工具调用的进度、结果、问题或需要用户确认的事项。"
+            "仅供 dot / GPT 主会话或总监使用：消息通过当前访问密钥配置的 DSH 调度主代理会话（即与用户对话的会话）直接发给用户。"
+            "内部子代理不要调用本工具——子代理使用自身内置的父代理通知机制，由总监汇总后再调用本工具反馈用户。"
+            "message 应写清要直接告诉用户的进展、结果、问题或确认事项。"
+            "未配置调度主代理时返回「没有主代理在接收」；插件全局禁用子代理时反馈工具仍可用。"
+        ),
+        "inputSchema": {
+            "type": "object", "additionalProperties": False, "properties": {
+                "message": {"type": "string", "description": "要直接反馈给用户的完整消息（进度、结果、问题或需要用户确认的事项）"},
+            },
+            "required": ["message"],
+        },
+    },
+    {
         "name": "notify_parent",
         "description": (
             "子代理向自己的父对话发送一条进度或结果消息；主代理 wait_agent 会立即收到。"
@@ -1484,6 +1522,7 @@ IMPL = {
     "followup_task": tool_followup_task,
     "interrupt_agent": tool_interrupt_agent,
     "get_current_session_info": tool_get_current_session_info,
+    "tool_call_feedback": tool_tool_call_feedback,
     "notify_parent": tool_notify_parent,
     "list_agent_messages": tool_list_agent_messages,
     "ack_agent_messages": tool_ack_agent_messages,
@@ -1513,7 +1552,8 @@ def _rpc_error(rid, code: int, message: str) -> dict:
 
 
 def mcp_dispatch(handler: BaseHTTPRequestHandler, req: dict, caller_id: str = "",
-                 allowed_roots: list[str] | set[str] | None = None) -> dict | None:
+                 allowed_roots: list[str] | set[str] | None = None,
+                 key_policy: dict | None = None) -> dict | None:
     method = req.get("method", "")
     rid = req.get("id")
     params = req.get("params") or {}
@@ -1534,6 +1574,10 @@ def mcp_dispatch(handler: BaseHTTPRequestHandler, req: dict, caller_id: str = ""
                 "需要并发独立工作或继续同一 DSH 子代理会话时，用 spawn_agent / list_agents / wait_agent / "
                 "send_message / followup_task / interrupt_agent；send_message 用于向运行中的子代理实时插入指令，"
                 "followup_task 用于空闲续聊或排队下一轮。不要把一个工具调用当成阻塞宿主机的队列。"
+                "需要直接向用户反馈工具调用进度、结果、问题或需要用户确认的事项时，由 dot / GPT 主会话或总监使用 tool_call_feedback；"
+                "消息通过当前密钥配置的 DSH 调度主代理会话（与用户对话的会话）投递。"
+                "内部子代理不要调用 tool_call_feedback，改用自身内置的父代理通知机制，由总监汇总后再反馈用户。"
+                "全局禁用子代理不会禁用 tool_call_feedback。"
                 "可用 list_roots 查看多个工作树；工作区工具可传 root 别名切换根目录，默认是主工作树。"
             ),
         }}
@@ -1550,18 +1594,24 @@ def mcp_dispatch(handler: BaseHTTPRequestHandler, req: dict, caller_id: str = ""
         if fn is None:
             return _rpc_error(rid, -32601, f"未知工具：{name}")
         started = time.time()
-        root_token = name_token = None
+        root_token = name_token = key_token = None
         try:
             if not isinstance(args, dict):
                 raise ValueError("tools/call arguments 必须是对象")
             args = dict(args)
+            key_token = _ACTIVE_KEY_POLICY.set(key_policy)
+            if name in SUBAGENT_TOOL_NAMES and not SUBAGENT_ENABLED:
+                raise ValueError(
+                    f"当前 Code MCP 插件已全局禁用子代理功能，无法调用 {name}；"
+                    "请在 Code MCP 设置中启用子代理后再试")
             if name == "list_roots":
                 out = tool_list_roots(allowed_roots)
             elif name == "list_commands":
                 out = tool_list_commands(allowed_roots)
             elif name in ROOT_AWARE:
-                root_name = _root_name_for(args.pop("root", None), allowed_roots)
-                root_token = _ACTIVE_ROOT.set(ROOTS[root_name])
+                base_root, roots, _ = _current_root_snapshot()
+                root_name = _root_name_for(args.pop("root", None), allowed_roots, base_root, roots)
+                root_token = _ACTIVE_ROOT.set(roots[root_name])
                 name_token = _ACTIVE_ROOT_NAME.set(root_name)
             if name in ("list_roots", "list_commands"):
                 pass
@@ -1599,6 +1649,8 @@ def mcp_dispatch(handler: BaseHTTPRequestHandler, req: dict, caller_id: str = ""
                 _ACTIVE_ROOT.reset(root_token)
             if name_token is not None:
                 _ACTIVE_ROOT_NAME.reset(name_token)
+            if key_token is not None:
+                _ACTIVE_KEY_POLICY.reset(key_token)
     if method.startswith("notifications/"):
         return None
     return _rpc_error(rid, -32601, f"未实现的方法：{method}")
@@ -1611,7 +1663,7 @@ def mcp_dispatch(handler: BaseHTTPRequestHandler, req: dict, caller_id: str = ""
 def _pass_file_hint() -> str:
     path = STATE_DIR / "passphrase.txt"
     try:
-        return path.relative_to(BASE_ROOT).as_posix()
+        return path.relative_to(_current_root_snapshot()[0]).as_posix()
     except ValueError:
         return str(path)
 
@@ -1691,12 +1743,13 @@ def _token_valid(token: str) -> bool:
     return bool(_token_owner(token))
 
 
-def _static_key_policy(token: str) -> dict | None:
+def _static_key_policy(token: str, policies: dict[str, dict] | None = None) -> dict | None:
     """Plugin key lookup with constant-time comparison; unbound keys stay invalid."""
     if not token:
         return None
+    table = policies if policies is not None else _current_root_snapshot()[2]
     found: dict | None = None
-    for candidate, policy in KEY_POLICY.items():
+    for candidate, policy in table.items():
         if secrets.compare_digest(candidate, token):
             found = policy
     if found is None or not found.get("roots"):
@@ -1704,7 +1757,7 @@ def _static_key_policy(token: str) -> dict | None:
     return found
 
 
-def _oauth_key_policy(token: str) -> dict | None:
+def _oauth_key_policy(token: str, policies: dict[str, dict] | None = None) -> dict | None:
     """Resolve an OAuth access token to the plugin key policy it was authorized for."""
     if not token:
         return None
@@ -1715,7 +1768,8 @@ def _oauth_key_policy(token: str) -> dict | None:
         key_id = str(rec.get("key_id") or "")
     if not key_id:
         return None
-    for policy in KEY_POLICY.values():
+    table = policies if policies is not None else _current_root_snapshot()[2]
+    for policy in table.values():
         if str(policy.get("id") or "") == key_id and policy.get("roots"):
             return policy
     return None
@@ -1786,7 +1840,8 @@ def handle_authorize_get(handler, query: dict) -> tuple[int, str, str]:
             "exp": time.time() + 600,
         }
     scope = query.get("scope") or "code:read code:write"
-    if PLUGIN_CONFIG is not None or KEY_POLICY:
+    _, roots, policies = _current_root_snapshot()
+    if PLUGIN_CONFIG is not None or policies:
         page = PLUGIN_AUTH_PAGE.format(client=html.escape(client_id),
                                        scope=html.escape(scope),
                                        base=html.escape(base, quote=True), req=req)
@@ -1794,7 +1849,7 @@ def handle_authorize_get(handler, query: dict) -> tuple[int, str, str]:
         page = AUTH_PAGE.format(client=html.escape(client_id),
                                 scope=html.escape(scope),
                                 base=html.escape(base, quote=True), req=req,
-                                root=html.escape(", ".join(f"{n}={p}" for n, p in sorted(ROOTS.items()))),
+                                root=html.escape(", ".join(f"{n}={p}" for n, p in sorted(roots.items()))),
                                 pass_file=html.escape(_pass_file_hint()))
     return 200, page, "text/html; charset=utf-8"
 
@@ -1807,8 +1862,9 @@ def handle_authorize_post(form: dict) -> tuple[int, str, str, dict]:
         with LOCK:
             PENDING.pop(req, None)
         return 400, "text/plain; charset=utf-8", "授权请求已过期，请重新发起", {}
-    if PLUGIN_CONFIG is not None or KEY_POLICY:
-        policy = _static_key_policy(form.get("access_key", "") or form.get("passphrase", ""))
+    policies = _current_root_snapshot()[2]
+    if PLUGIN_CONFIG is not None or policies:
+        policy = _static_key_policy(form.get("access_key", "") or form.get("passphrase", ""), policies)
         if policy is None:
             return 403, "text/plain; charset=utf-8", "访问密钥无效或未绑定可访问的文件夹", {}
         pending["key_id"] = str(policy.get("id") or "")
@@ -1945,19 +2001,21 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/authorize":
             return self._send(*handle_authorize_get(self, query))
         if path == "/healthz":
-            return self._json(200, {"ok": True, "tools": len(TOOLS), "root": str(ROOT),
+            base_root, roots, policies = _current_root_snapshot()
+            return self._json(200, {"ok": True, "tools": len(TOOLS), "root": str(base_root),
                                      "runner_online": _runner_heartbeat() is not None,
-                                     "auth": "keys" if (PLUGIN_CONFIG is not None or KEY_POLICY) else "oauth",
-                                     "keys": len(KEY_POLICY), "commands": len(COMMAND_SPECS),
-                                     "roots": [{"name": n, "path": str(p)} for n, p in sorted(ROOTS.items())]})
+                                     "auth": "keys" if (PLUGIN_CONFIG is not None or policies) else "oauth",
+                                     "keys": len(policies), "commands": len(COMMAND_SPECS),
+                                     "roots": [{"name": n, "path": str(p)} for n, p in sorted(roots.items())]})
         if path.startswith("/shots/"):
             name = path[len("/shots/"):]
             if not re.fullmatch(r"[\w.-]+\.png", name):
                 return self._send(404, "not found", "text/plain; charset=utf-8")
-            if PLUGIN_CONFIG is not None or KEY_POLICY:
+            policies = _current_root_snapshot()[2]
+            if PLUGIN_CONFIG is not None or policies:
                 auth = self.headers.get("Authorization", "")
                 token = auth[7:] if auth.lower().startswith("bearer ") else ""
-                if _static_key_policy(token) is None and _oauth_key_policy(token) is None:
+                if _static_key_policy(token, policies) is None and _oauth_key_policy(token, policies) is None:
                     return self._json(401, {"error": "invalid_token"}, {"WWW-Authenticate": "Bearer"})
             try:
                 raw = (STATE_DIR / "shots" / name).read_bytes()
@@ -1967,11 +2025,12 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/mcp":
             return self._json(405, {"error": "本服务器不提供 SSE 长连接，POST /mcp 即可"})
         if path == "/":
+            _, roots, _ = _current_root_snapshot()
             return self._send(200, (
                 "<h2>code-mcp</h2><p>项目根：<code>{1}</code></p>"
                 "<p>MCP 端点：<code>{0}/mcp</code></p>"
                 "<p>在 Gemini dev mode 里填这个地址，授权走 OAuth。</p>"
-            ).format(html.escape(base), html.escape(", ".join(f"{n}={p}" for n, p in sorted(ROOTS.items())))),
+            ).format(html.escape(base), html.escape(", ".join(f"{n}={p}" for n, p in sorted(roots.items())))),
                 "text/html; charset=utf-8")
         return self._send(404, "not found", "text/plain; charset=utf-8")
 
@@ -2002,10 +2061,12 @@ class Handler(BaseHTTPRequestHandler):
             auth = self.headers.get("Authorization", "")
             token = auth[7:] if auth.lower().startswith("bearer ") else ""
             allowed_roots: list[str] | None = None
-            if PLUGIN_CONFIG is not None or KEY_POLICY:
+            policy = None
+            policies = _current_root_snapshot()[2]
+            if PLUGIN_CONFIG is not None or policies:
                 # Plugin mode: static keys and key-scoped OAuth access tokens
                 # are confined to that key's bound folders.
-                policy = _static_key_policy(token) or _oauth_key_policy(token)
+                policy = _static_key_policy(token, policies) or _oauth_key_policy(token, policies)
                 if policy is not None:
                     owner_id = "key_" + str(policy.get("id") or "default")
                     allowed_roots = list(policy.get("roots") or [])
@@ -2029,13 +2090,14 @@ class Handler(BaseHTTPRequestHandler):
                     caller_id=_conversation_identity(
                         ((item.get("params") or {}).get("_meta")
                          if isinstance(item, dict) else None), owner_id),
-                    allowed_roots=allowed_roots)
+                    allowed_roots=allowed_roots, key_policy=policy)
                                        for item in req) if r]
                 return self._json(200, replies)
             req_params = req.get("params") if isinstance(req, dict) else None
             req_meta = req_params.get("_meta") if isinstance(req_params, dict) else None
             caller_id = _conversation_identity(req_meta, owner_id)
-            reply = mcp_dispatch(self, req, caller_id=caller_id, allowed_roots=allowed_roots)
+            reply = mcp_dispatch(self, req, caller_id=caller_id, allowed_roots=allowed_roots,
+                                 key_policy=policy)
             if reply is None:
                 return self._send(202, b"", "application/json")
             extra = {}
@@ -2056,7 +2118,7 @@ def _warm_git_loop(interval: int = 300) -> None:
     while True:
         try:
             subprocess.run(["git", "status", "--short", "--untracked-files=normal"],
-                           cwd=str(BASE_ROOT), capture_output=True, timeout=600,
+                           cwd=str(_current_root_snapshot()[0]), capture_output=True, timeout=600,
                            creationflags=CREATE_NO_WINDOW)
         except Exception:
             pass

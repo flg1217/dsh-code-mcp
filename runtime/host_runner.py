@@ -69,14 +69,9 @@ ROOT = _LEGACY_ROOT
 def _discover_roots(base: Path) -> dict[str, Path]:
     roots = {base.name: base}
     parent = base.parent
-    try:
-        siblings = list(parent.iterdir())
-    except OSError:
-        siblings = []
-    for item in sorted(siblings, key=lambda p: p.name):
-        if (item.is_dir() and item.name.startswith(base.name + "_")
-                and (item / ".git").exists()):
-            roots[item.name] = item.resolve()
+    for item in plugin_config.discover_worktrees(base):
+        if item.name not in roots:
+            roots[item.name] = item
     for raw in re.split(r"[,;]", os.environ.get("CODE_MCP_ROOTS", "")):
         name = raw.strip()
         if not name:
@@ -92,10 +87,14 @@ def _discover_roots(base: Path) -> dict[str, Path]:
     return roots
 
 
-if PLUGIN_CONFIG is not None:
-    ROOT, ROOTS = plugin_config.build_roots(PLUGIN_CONFIG, _LEGACY_ROOT)
-else:
-    ROOTS = _discover_roots(ROOT)
+def _current_root_state() -> tuple[Path, dict[str, Path]]:
+    """Build fresh roots from current disk state; never cache across requests."""
+    if PLUGIN_CONFIG is not None:
+        return plugin_config.build_roots(PLUGIN_CONFIG, _LEGACY_ROOT)
+    return _LEGACY_ROOT, _discover_roots(_LEGACY_ROOT)
+
+
+ROOT, ROOTS = _current_root_state()
 
 
 COMMAND_SPECS, COMMAND_ERRORS, COMMAND_CONFIG_PATH = (
@@ -107,21 +106,23 @@ _COMMAND_SEM_LOCK = threading.Lock()
 
 
 def _root_path(value: str | None) -> Path:
+    base_root, roots = _current_root_state()
     if value is None or not str(value).strip():
-        return ROOT
+        return base_root
     raw = str(value).strip()
-    if raw in ROOTS:
-        return ROOTS[raw]
+    if raw in roots:
+        return roots[raw]
     candidate = Path(raw).resolve()
-    for root in ROOTS.values():
+    for root in roots.values():
         if candidate == root:
             return root
-    raise ValueError(f"未知 root：{raw}；可用：{', '.join(sorted(ROOTS))}")
+    raise ValueError(f"未知 root：{raw}；可用：{', '.join(sorted(roots))}")
 
 
 def _root_name(path: Path | str) -> str:
+    _, roots = _current_root_state()
     target = Path(path).resolve()
-    for name, root in ROOTS.items():
+    for name, root in roots.items():
         if root == target:
             return name
     return target.name
@@ -550,6 +551,7 @@ class AgentManager:
 
     def __init__(self, root: Path, state: Path, *, codex_cmd: list[str] | None = None,
                  roots: dict[str, Path] | None = None,
+                 roots_provider=None,
                  max_concurrency: int = AGENT_MAX_CONCURRENCY,
                  result_ttl: float = AGENT_RESULT_TTL_SECONDS,
                  dedup_ttl: float = AGENT_DEDUP_TTL_SECONDS,
@@ -560,6 +562,7 @@ class AgentManager:
         self.roots = {str(k): Path(v).resolve() for k, v in (roots or {self.root.name: self.root}).items()}
         if self.root.name not in self.roots:
             self.roots[self.root.name] = self.root
+        self._roots_provider = roots_provider
         self.state = Path(state).resolve()
         self.log_path = self.state / "runner.log"
         self.db_path = self.state / "agents.sqlite3"
@@ -1109,25 +1112,33 @@ class AgentManager:
         raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
+    def _current_root_state(self) -> tuple[Path, dict[str, Path]]:
+        if self._roots_provider is None:
+            return self.root, self.roots
+        base_root, roots = self._roots_provider()
+        resolved = {str(name): Path(path).resolve() for name, path in roots.items()}
+        return Path(base_root).resolve(), resolved or self.roots
+
     def _root_alias_for_workspace(self, workspace: str | Path) -> str:
         target = Path(workspace).resolve()
-        for name, root in self.roots.items():
+        _, roots = self._current_root_state()
+        for name, root in roots.items():
             if root == target:
                 return name
         return target.name
 
     def _resolve_root_arg(self, raw) -> tuple[str, Path]:
-        base_name = self.root.name
+        base_root, roots = self._current_root_state()
         if raw is None or not str(raw).strip():
-            return base_name, self.root
+            return base_root.name, base_root
         text = str(raw).strip()
-        if text in self.roots:
-            return text, self.roots[text]
+        if text in roots:
+            return text, roots[text]
         candidate = Path(text).resolve()
-        for name, root in self.roots.items():
+        for name, root in roots.items():
             if candidate == root:
                 return name, root
-        raise AgentError(f"未知 root：{text}；可用：{', '.join(sorted(self.roots))}")
+        raise AgentError(f"未知 root：{text}；可用：{', '.join(sorted(roots))}")
 
     def _current_run_id_locked(self, agent: dict) -> str | None:
         run_ids = agent["run_ids"]
@@ -2682,7 +2693,9 @@ def run_screenshot(request_id: str, payload: dict) -> dict:
 # Docker（固定 compose + 服务白名单，不接任意 docker 参数）
 # --------------------------------------------------------------------------- #
 
-def _compose_args(base: Path = ROOT) -> list[str]:
+def _compose_args(base: Path | None = None) -> list[str]:
+    if base is None:
+        base = _root_path(None)
     path = (base / COMPOSE_FILE).resolve()
     if not path.is_file():
         raise FileNotFoundError(f"compose 文件不存在：{path}")
@@ -2703,11 +2716,14 @@ def _container_name(name: str) -> str:
     return name
 
 
-def _volume_arg(host: str, inner: str, mode: str, base: Path = ROOT) -> str:
+def _volume_arg(host: str, inner: str, mode: str, base: Path | None = None) -> str:
+    if base is None:
+        base = _root_path(None)
     raw = Path(host)
     src = (raw if raw.is_absolute() else base / raw).resolve()
     contained = False
-    for root in ROOTS.values():
+    _, roots = _current_root_state()
+    for root in roots.values():
         try:
             src.relative_to(root)
             contained = True
@@ -2759,7 +2775,9 @@ def _run_container(payload: dict) -> dict:
     return _run(cmd, base, timeout=300)
 
 
-def _remove_container(name: str, base: Path = ROOT) -> dict:
+def _remove_container(name: str, base: Path | None = None) -> dict:
+    if base is None:
+        base = _root_path(None)
     name = _container_name(name)
     if name in PROTECTED_CONTAINERS:
         raise ValueError(f"受保护的容器不能删：{name}")
@@ -3170,7 +3188,8 @@ def serve() -> int:
         _log(f"已有执行器在跑，本实例退出（pid {os.getpid()}）")
         return 0
     _log(f"执行器启动 pid={os.getpid()} root={ROOT} state={STATE}")
-    manager = AgentManager(ROOT, STATE, roots=ROOTS, max_concurrency=AGENT_MAX_CONCURRENCY,
+    manager = AgentManager(ROOT, STATE, roots=ROOTS, roots_provider=_current_root_state,
+                           max_concurrency=AGENT_MAX_CONCURRENCY,
                            result_ttl=AGENT_RESULT_TTL_SECONDS,
                            dedup_ttl=AGENT_DEDUP_TTL_SECONDS)
     if AGENT_CALLBACK_PORT:

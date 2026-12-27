@@ -1,8 +1,8 @@
-import { mkdtempSync, mkdirSync, rmSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { afterAll, describe, expect, it } from 'vitest'
-import { buildRootEntries, expandPath, readConfig, type Config } from '../src/config.js'
+import { allowedSessionRoots, buildRootEntries, expandPath, isPathInAllowedRoots, readConfig, type Config } from '../src/config.js'
 
 const temp = mkdtempSync(join(tmpdir(), 'dsh-code-mcp-config-'))
 const first = join(temp, 'a', 'project')
@@ -11,9 +11,24 @@ const other = join(temp, 'other')
 for (const dir of [first, second, other]) mkdirSync(dir, { recursive: true })
 const firstWorktree = join(temp, 'a', 'project_wt')
 const secondWorktree = join(temp, 'b', 'project_wt')
-for (const dir of [firstWorktree, secondWorktree]) {
-  mkdirSync(join(dir, '.git'), { recursive: true })
+function makeLinkedWorktree(dir: string, adminName: string): void {
+  mkdirSync(dir, { recursive: true })
+  const admin = join(dirname(dir), '.git', 'worktrees', adminName)
+  mkdirSync(admin, { recursive: true })
+  const marker = join(dir, '.git')
+  writeFileSync(marker, `gitdir: ${admin}\n`)
+  writeFileSync(join(admin, 'gitdir'), `${marker}\n`)
 }
+makeLinkedWorktree(firstWorktree, 'wt-a')
+makeLinkedWorktree(secondWorktree, 'wt-b')
+// Non-normative siblings and lookalikes that only carry a .git directory or a broken .git file.
+const notAWorktree = join(temp, 'a', 'project_bad')
+mkdirSync(join(notAWorktree, '.git'), { recursive: true })
+const fakeWorktree = join(temp, 'a', 'project_fake')
+mkdirSync(fakeWorktree, { recursive: true })
+writeFileSync(join(fakeWorktree, '.git'), 'gitdir: ../missing-admin-dir\n')
+const emptySuffix = join(temp, 'a', 'project_')
+mkdirSync(emptySuffix, { recursive: true })
 
 afterAll(() => { rmSync(temp, { recursive: true, force: true }) })
 
@@ -23,8 +38,11 @@ function volatile<T>(value: T) {
 
 function fakeConfig(overrides: Record<string, unknown> = {}): Config {
   const base = {
+    remoteTestServices: [],
+    remoteTestProxyPort: 8935,
     enabled: true,
     autoStart: true,
+    subagentEnabled: true,
     host: '127.0.0.1',
     port: 8932,
     publicBase: '',
@@ -104,5 +122,35 @@ describe('config helpers', () => {
     expect(paths).toContain(firstWorktree)
     expect(paths).toContain(second)
     expect(paths).not.toContain(secondWorktree)
+    expect(paths).not.toContain(notAWorktree)
+    expect(paths).not.toContain(fakeWorktree)
+    expect(paths).not.toContain(emptySuffix)
+  })
+
+  it('resolves the global subagent switch and trims the per-key scheduler session', () => {
+    const resolved = readConfig(fakeConfig({
+      keys: [
+        { id: 'k1', name: 'feedback', token: 't1', paths: [first], allowWorktrees: false, schedulerSessionId: ' session-abc ' },
+        { id: 'k2', name: 'defaults', token: 't2', paths: [second], allowWorktrees: false },
+      ],
+    }))
+    expect(resolved.subagentEnabled).toBe(true)
+    expect(resolved.keys[0]).toMatchObject({ schedulerSessionId: 'session-abc' })
+    expect(resolved.keys[1]).toMatchObject({ schedulerSessionId: '' })
+    expect('subagentEnabled' in resolved.keys[0]!).toBe(false)
+    const disabled = readConfig(fakeConfig({ subagentEnabled: false, keys: [] }))
+    expect(disabled.subagentEnabled).toBe(false)
+  })
+
+  it('scopes session cwd to bound folders and allowed sibling worktrees only', () => {
+    const withWorktrees = allowedSessionRoots([first], true)
+    const withoutWorktrees = allowedSessionRoots([first], false)
+    expect(isPathInAllowedRoots(first, withWorktrees)).toBe(true)
+    expect(isPathInAllowedRoots(join(first, 'src', 'nested'), withWorktrees)).toBe(true)
+    expect(isPathInAllowedRoots(firstWorktree, withWorktrees)).toBe(true)
+    expect(isPathInAllowedRoots(firstWorktree, withoutWorktrees)).toBe(false)
+    expect(isPathInAllowedRoots(second, withWorktrees)).toBe(false)
+    expect(isPathInAllowedRoots(other, withWorktrees)).toBe(false)
+    expect(isPathInAllowedRoots(undefined, withWorktrees)).toBe(false)
   })
 })

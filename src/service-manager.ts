@@ -14,7 +14,7 @@ import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
-import { buildRootEntries, expandPath, type ResolvedConfig } from './config.js'
+import { buildRootEntries, expandPath, type ResolvedConfig, type ResolvedKey } from './config.js'
 import type { AgentSummary, DshBridgeInfo } from './dsh-agent-bridge.js'
 import type { RemoteStatus } from './remote-access.js'
 
@@ -179,7 +179,11 @@ export class CodeMcpServiceManager {
   constructor(
     private readonly ctx: Context,
     private readonly readConfig: () => ResolvedConfig,
-    private readonly bridge?: { ensureStarted: () => Promise<DshBridgeInfo>; summaries: () => AgentSummary[] },
+    private readonly bridge?: {
+      ensureStarted: () => Promise<DshBridgeInfo>
+      summaries: () => AgentSummary[]
+      validateKeySchedulerSession?: (key: Pick<ResolvedKey, 'schedulerSessionId' | 'paths' | 'allowWorktrees'>) => Promise<{ ok: boolean; error?: string }>
+    },
     private readonly remote?: () => RemoteStatus,
   ) {
     const initial = readConfig()
@@ -267,15 +271,30 @@ export class CodeMcpServiceManager {
       callbackPort = await pickCallbackPort(config.port)
       this.callbackPortCache = { basePort: config.port, port: callbackPort }
     }
-    const keys = config.keys
-      .filter(key => key.token.trim() !== '')
-      .map(key => ({
+    const keys = []
+    for (const key of config.keys.filter(item => item.token.trim() !== '')) {
+      let schedulerSessionId = key.schedulerSessionId
+      if (schedulerSessionId !== '' && this.bridge?.validateKeySchedulerSession !== undefined) {
+        try {
+          const check = await this.bridge.validateKeySchedulerSession(key)
+          if (!check.ok) {
+            this.ctx.logger.warn(`dsh-code-mcp: key "${key.name}" 的 DSH 调度主代理会话无效，已忽略：${check.error ?? '不在允许的目录范围内'}`)
+            schedulerSessionId = ''
+          }
+        } catch (error) {
+          // 早期启动时 DSH 会话列表可能尚未就绪；保留配置，投递时还会再次校验目录范围。
+          this.ctx.logger.warn(`dsh-code-mcp: 暂时无法校验 key "${key.name}" 的 DSH 调度主代理会话：${error instanceof Error ? error.message : String(error)}`)
+        }
+      }
+      keys.push({
         id: key.id,
         name: key.name,
         token: key.token,
         paths: key.paths.filter(path => roots.some(root => root.path === path)),
         allowWorktrees: key.allowWorktrees,
-      }))
+        schedulerSessionId,
+      })
+    }
     const bridgeInfo = this.bridge === undefined ? undefined : await this.bridge.ensureStarted()
     let commandConfigStamp = ''
     try {
@@ -294,6 +313,7 @@ export class CodeMcpServiceManager {
       baseRoot,
       roots,
       keys,
+      subagentEnabled: config.subagentEnabled,
       remoteTestServices: config.remoteTestServices,
       remoteTestProxyPort: config.remoteTestProxyPort,
       ...bridgeInfo === undefined ? {} : { dshBridgeUrl: bridgeInfo.url, dshBridgeToken: bridgeInfo.token },

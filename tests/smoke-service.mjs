@@ -1,6 +1,6 @@
 /** Standalone smoke test for the built service manager (no DSH required). */
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { CodeMcpServiceManager } from '../lib/service-manager.js'
@@ -16,6 +16,7 @@ writeFileSync(join(dirB, 'other.txt'), 'hello-b')
 const config = {
   enabled: true,
   autoStart: true,
+  subagentEnabled: false,
   host: '127.0.0.1',
   port: 18949,
   publicBase: '',
@@ -25,9 +26,11 @@ const config = {
   subagentProvider: '',
   subagentModel: '',
   subagentReasoningEffort: '',
+  remoteTestServices: [],
+  remoteTestProxyPort: 8935,
   keys: [
-    { id: 'k1', name: 'only-a', token: 'smoke-token-a', hint: 'en-a', paths: [dirA] },
-    { id: 'k2', name: 'a-b', token: 'smoke-token-ab', hint: 'n-ab', paths: [dirA, dirB] },
+    { id: 'k1', name: 'only-a', token: 'smoke-token-a', hint: 'en-a', paths: [dirA], schedulerSessionId: 'session-smoke-scheduler' },
+    { id: 'k2', name: 'a-b', token: 'smoke-token-ab', hint: 'n-ab', paths: [dirA, dirB], schedulerSessionId: '' },
   ],
 }
 
@@ -44,6 +47,11 @@ try {
   assert.equal(status.server.healthy, true, 'server health')
   assert.equal(status.runner.online, true, 'runner online')
   assert.equal(status.endpoint, 'http://127.0.0.1:18949/mcp')
+  const runtimeConfig = JSON.parse(readFileSync(join(stateDir, 'code-mcp-config.json'), 'utf8'))
+  assert.equal(runtimeConfig.subagentEnabled, false)
+  assert.equal(runtimeConfig.keys[0].schedulerSessionId, 'session-smoke-scheduler')
+  assert.equal('subagentEnabled' in runtimeConfig.keys[0], false)
+  assert.equal('subagentEnabled' in runtimeConfig.keys[1], false)
 
   const call = async (token, name, args = {}) => {
     const res = await fetch(status.endpoint, {
@@ -67,6 +75,15 @@ try {
   result = await call('smoke-token-ab', 'read_file', { path: 'other.txt', root: 'proj-b' })
   assert.equal(result.isError, false, result.text)
   assert.match(result.text, /hello-b/)
+  result = await call('smoke-token-a', 'spawn_agent', { task_name: 'x', message: 'y', request_id: 'smoke-disabled' })
+  assert.equal(result.isError, true, 'globally disabled subagents must reject spawn_agent')
+  assert.match(result.text, /已全局禁用子代理功能/)
+  result = await call('smoke-token-a', 'tool_call_feedback', { message: 'still available' })
+  assert.equal(result.isError, true, 'feedback must pass the subagent gate but has no DSH bridge in this smoke test')
+  assert.match(result.text, /DSH 子代理桥/)
+  result = await call('smoke-token-ab', 'tool_call_feedback', { message: 'no receiver' })
+  assert.equal(result.isError, true, 'key without scheduler must reject feedback even when subagents are disabled')
+  assert.match(result.text, /没有主代理在接收/)
 
   await manager.action('restart')
   status = await manager.refreshStatus()

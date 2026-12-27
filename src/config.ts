@@ -6,9 +6,9 @@
  * bundled Python processes (server.py + host_runner.py).
  */
 
-import { existsSync, readdirSync, statSync } from 'node:fs'
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join, normalize, resolve } from 'node:path'
+import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from 'node:path'
 import type { Volatile } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import type {} from '@deepseek-ai/dsh-settings'
@@ -23,6 +23,7 @@ export interface McpKeyInput {
   hint?: string
   paths?: string[]
   allowWorktrees?: boolean
+  schedulerSessionId?: string
 }
 
 export interface RemoteTestServiceInput {
@@ -44,6 +45,7 @@ export interface ConfigInput {
   remoteTestProxyPort?: number
   enabled?: boolean
   autoStart?: boolean
+  subagentEnabled?: boolean
   host?: string
   port?: number
   publicBase?: string
@@ -67,6 +69,7 @@ export interface Config {
   remoteTestProxyPort: Volatile<number>
   enabled: Volatile<boolean>
   autoStart: Volatile<boolean>
+  subagentEnabled: Volatile<boolean>
   host: Volatile<string>
   port: Volatile<number>
   publicBase: Volatile<string>
@@ -95,6 +98,7 @@ export const Config: z<ConfigInput, Config> = z.object({
   remoteTestProxyPort: z.natural().min(1).max(65535).default(8935).description('本地测试代理监听端口（隧道 Public Hostname 指向此端口）').volatile(),
   enabled: z.boolean().default(true).description('启用 code-mcp 插件').volatile(),
   autoStart: z.boolean().default(true).description('DSH 启动时自动运行 code-mcp 服务').volatile(),
+  subagentEnabled: z.boolean().default(true).description('全局启用 DSH 子代理功能；禁用后所有 key 的子代理工具返回错误，但直接向用户反馈的 tool_call_feedback 仍可用').volatile(),
   host: z.string().default('127.0.0.1').description('MCP 监听地址（远程访问需改为 0.0.0.0 并配置 publicBase）').volatile(),
   port: z.natural().min(1).max(65535).default(DEFAULT_PORT).description('MCP 监听端口（默认 8932，避开旧桥 8931）').volatile(),
   publicBase: z.string().default('').description('对外公开地址（可选，例如反向代理 / 隧道地址）').volatile(),
@@ -116,7 +120,8 @@ export const Config: z<ConfigInput, Config> = z.object({
     token: z.string().role('secret').default(''),
     hint: z.string().default(''),
     paths: z.array(z.string()).default([]),
-    allowWorktrees: z.boolean().default(true).description('允许访问绑定目录同父目录下 <目录名>_* 的 Git worktree'),
+    allowWorktrees: z.boolean().default(true).description('允许访问绑定目录同父目录下规范命名的 <目录名>_<Name> linked Git worktree'),
+    schedulerSessionId: z.string().default('').description('DSH 调度主代理会话（与用户对话的会话）ID（可选；tool_call_feedback 用于直接向用户反馈，消息经该会话投递；留空时返回「没有主代理在接收」）'),
   })).default([]).description('访问密钥；每个 key 绑定一个或多个可访问文件夹').volatile(),
 })
 
@@ -127,6 +132,7 @@ export interface ResolvedKey {
   hint: string
   paths: string[]
   allowWorktrees: boolean
+  schedulerSessionId: string
 }
 
 export interface ResolvedConfig {
@@ -134,6 +140,7 @@ export interface ResolvedConfig {
   remoteTestProxyPort: number
   enabled: boolean
   autoStart: boolean
+  subagentEnabled: boolean
   host: string
   port: number
   publicBase: string
@@ -203,7 +210,15 @@ export function readConfig(config: Config): ResolvedConfig {
     const hint = typeof raw.hint === 'string' && raw.hint.trim() !== ''
       ? raw.hint.trim()
       : (token.length >= 4 ? token.slice(-4) : '')
-    keys.push({ id, name, token, hint, paths, allowWorktrees: raw.allowWorktrees !== false })
+    keys.push({
+      id,
+      name,
+      token,
+      hint,
+      paths,
+      allowWorktrees: raw.allowWorktrees !== false,
+      schedulerSessionId: typeof raw.schedulerSessionId === 'string' ? raw.schedulerSessionId.trim() : '',
+    })
   }
   const remoteTestServices: RemoteTestServiceResolved[] = []
   for (const raw of (config.remoteTestServices.get() ?? [])) {
@@ -225,6 +240,7 @@ export function readConfig(config: Config): ResolvedConfig {
     remoteTestProxyPort: Number.isInteger(proxyPortRaw) && proxyPortRaw >= 1 && proxyPortRaw <= 65535 ? proxyPortRaw : 8935,
     enabled: config.enabled.get(),
     autoStart: config.autoStart.get(),
+    subagentEnabled: config.subagentEnabled.get() !== false,
     host,
     port,
     publicBase: config.publicBase.get().trim().replace(/\/+$/, ''),
@@ -254,7 +270,39 @@ export interface RootEntry {
   path: string
 }
 
-/** Same-parent `<boundDirName>_*` Git worktrees, matching the legacy code-mcp convention. */
+function readFirstLine(path: string): string | undefined {
+  try {
+    return readFileSync(path, 'utf8').split(/\r?\n/, 1)[0]?.trim()
+  } catch {
+    return undefined
+  }
+}
+
+/** A normative linked Git worktree has a `.git` file pointing at a worktrees admin directory. */
+function isLinkedGitWorktree(candidate: string): boolean {
+  const marker = join(candidate, '.git')
+  try {
+    if (!statSync(marker).isFile()) return false
+  } catch {
+    return false
+  }
+  const line = readFirstLine(marker)
+  if (line === undefined || !/^gitdir:/i.test(line)) return false
+  const raw = line.slice(line.indexOf(':') + 1).trim()
+  if (raw === '') return false
+  try {
+    const gitdir = isAbsolute(raw) ? resolve(raw) : resolve(candidate, raw)
+    if (!statSync(gitdir).isDirectory()) return false
+    const back = readFirstLine(join(gitdir, 'gitdir'))
+    if (back === undefined || back === '') return false
+    const backPath = isAbsolute(back) ? resolve(back) : resolve(gitdir, back)
+    return comparablePath(canonicalPath(backPath)) === comparablePath(canonicalPath(marker))
+  } catch {
+    return false
+  }
+}
+
+/** Same-parent normative `<boundDirName>_<Name>` linked Git worktrees only. */
 export function discoverWorktrees(path: string): string[] {
   if (!isDirectory(path)) return []
   const prefix = `${basename(path)}_`
@@ -267,12 +315,65 @@ export function discoverWorktrees(path: string): string[] {
   const found: string[] = []
   for (const name of names) {
     if (!name.startsWith(prefix)) continue
+    const suffix = name.slice(prefix.length)
+    if (suffix === '' || suffix.trim() !== suffix || suffix === '.' || suffix === '..') continue
     const candidate = join(dirname(path), name)
     if (!isDirectory(candidate)) continue
-    if (!existsSync(join(candidate, '.git'))) continue
+    if (!isLinkedGitWorktree(candidate)) continue
     found.push(candidate)
   }
   return found
+}
+
+function canonicalPath(path: string): string {
+  try {
+    return realpathSync(path)
+  } catch {
+    return normalize(path)
+  }
+}
+
+function comparablePath(path: string): string {
+  const normalized = normalize(path)
+  return process.platform === 'win32' ? normalized.toLowerCase() : normalized
+}
+
+/** Directories a key may access for DSH sessions: its bound folders plus allowed sibling Git worktrees. */
+export function allowedSessionRoots(paths: readonly string[], allowWorktrees: boolean): string[] {
+  const roots: string[] = []
+  const seen = new Set<string>()
+  const add = (path: string): void => {
+    const canonical = canonicalPath(path)
+    const key = comparablePath(canonical)
+    if (seen.has(key)) return
+    seen.add(key)
+    roots.push(canonical)
+  }
+  for (const raw of paths) {
+    if (typeof raw !== 'string') continue
+    const expanded = expandPath(raw)
+    if (expanded === '' || !isDirectory(expanded)) continue
+    add(expanded)
+    if (allowWorktrees) {
+      for (const worktree of discoverWorktrees(expanded)) add(worktree)
+    }
+  }
+  return roots
+}
+
+/** True when the DSH session cwd is inside one of the allowed roots (or the root itself). */
+export function isPathInAllowedRoots(cwd: string | undefined, roots: readonly string[]): boolean {
+  if (typeof cwd !== 'string' || cwd.trim() === '') return false
+  const expanded = expandPath(cwd)
+  if (expanded === '') return false
+  const target = comparablePath(canonicalPath(expanded))
+  for (const root of roots) {
+    const base = comparablePath(canonicalPath(root))
+    if (target === base) return true
+    const rel = relative(base, target)
+    if (rel !== '' && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) return true
+  }
+  return false
 }
 
 /** Mirrors runtime/plugin_config.py's deterministic root alias assignment. */
@@ -310,5 +411,3 @@ export function buildRootEntries(config: ResolvedConfig): { baseRoot: string; ro
   const baseRoot = roots.find(root => root.path === config.baseRoot)?.path ?? roots[0]?.path ?? ''
   return { baseRoot, roots, missing }
 }
-
-

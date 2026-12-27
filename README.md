@@ -5,12 +5,14 @@
 ## 功能
 
 - **内置服务托管**：启动/停止/重启插件自己的 `server.py`（默认 `127.0.0.1:8932`）与 `host_runner.py`（保留 npm / 截图 / Docker 等宿主机工具）；状态目录默认 `~/.dsh/code-mcp`，与旧 code-mcp 完全隔离。
-- **多 Key + 文件夹权限**：每个 key 可绑定一个或多个存在的文件夹路径；密钥配置中默认勾选“允许访问同级的 Git worktree”，会自动允许访问绑定目录同父目录下命名形如 `<目录名>_*` 且包含 `.git` 的 Git worktree（可取消勾选）。`server.py` 在请求入口按 Bearer Token 解析允许的 root，`list_roots` 只返回该 key 的目录，越界路径和未授权 root 一律拒绝。未绑定任何存在文件夹的 key 不可用，`/mcp` 返回 401。
+- **多 Key + 文件夹权限**：每个 key 可绑定一个或多个存在的文件夹路径；密钥配置中默认勾选“允许访问同级的 Git worktree”，会自动允许访问绑定目录同父目录下按规范命名（`<目录名>_<Name>`）且 `.git` 为指向 Git worktree 管理目录的有效文件/引用（含回指校验）的 linked Git worktree（可取消勾选）。普通目录、`.git` 目录、断链引用或非规范名字不会被识别。允许根在每次 `list_roots`、root 别名/路径解析以及文件、`apply_patch`、命令、宿主机任务等工具访问时按当前磁盘和配置实时重算：进程启动后新增的规范 worktree 立即出现，删除后立即消失，无需重载插件；`allowWorktrees=false` 的 key 始终看不到也访问不了同级 worktree。`server.py` 在请求入口按 Bearer Token 解析允许的 root，`list_roots` 只返回该 key 的目录，越界路径和未授权 root 一律拒绝。未绑定任何存在文件夹的 key 不可用，`/mcp` 返回 401。
 - **DSH 子代理**：插件在 DSH 宿主进程内启动一个仅监听 loopback 的私有桥（随机端口 + 随机 token），`server.py` 的 agent 工具全部转发到这里。每次 `spawn_agent` 都会创建一个真实的 DSH Agent 会话（挂到对应工作区，标题 `Code MCP · 任务名`），模型与工具由 DSH 运行；子代理没有审批界面，因此每次启动/续跑前会自动切到 `danger-full-access` 完全访问预设（审批 `never`），避免卡在权限审批。`send_message` 通过 DSH 的 `Agent.steer()` 向运行中的子代理实时插入指令，在当前轮的下一个 step 边界生效；`followup_task` 负责空闲续聊，忙时按顺序排队下一轮。
+- **直接向用户反馈与按 key 的调度主代理会话**：`tool_call_feedback` 是给 dot / GPT 主会话（总监）**直接向用户反馈**的工具——把工具调用的进度、结果、问题或需要用户确认的事项，经当前 key 绑定的 DSH 调度主代理会话（即与用户对话的会话）直接发给用户。**内部子代理不要调用本工具**：子代理使用自身内置的父代理通知机制，由总监汇总后再调用本工具反馈用户。每个 key 可在「编辑密钥」里选择一个 DSH 调度主代理会话（可按会话标题或 SessionId 搜索、手动刷新）。候选列表来自官方 `sessionController.list`，只保留工作目录位于该 key 允许目录（含按其 `allowWorktrees` 允许的规范同级 worktree）内的主会话，并排除归档、空白、子代理、旁支与迁移中会话；冷会话标题缺失时用官方 `sessionQuery.readTitle` 补齐，失败才回退「未命名会话」。投递通过 DSH `Agent.steer()` 进入该用户会话；未配置时返回「没有主代理在接收…」。来源 key 与目录范围在每次投递时都会重新校验，OAuth 令牌继承对应 key 的调度配置。
+- **全局子代理开关**：`subagentEnabled` 是全局开关（默认启用），禁用后所有 key 调用 `spawn_agent` / `list_agents` / `wait_agent` / `send_message` / `followup_task` / `interrupt_agent` / `notify_parent` / 消息收发等子代理工具都会直接返回错误；已在运行的子代理不强制中断，文件工具、`get_current_session_info` 与用于直接向用户反馈的 `tool_call_feedback` 仍然可用。
 - **模型选择**：设置页的供应商、模型和推理强度都是动态下拉，实时读取 DSH 当前注册的供应商 / 模型 / 推理强度（`llm.listProviders` / `listModels` / `resolveModelInfo`），并标记 DSH 当前默认项；切换供应商会自动刷新模型与强度选项，只显示该模型实际支持的强度。留空跟随 DSH 当前默认模型，配置只影响新建子代理，不改动全局默认模型。
 - **远程访问**：参考 `@wenbin_wb/dsh-bridge` 的做法，在插件内提供统一入口反向代理（默认 `0.0.0.0:8942` → `127.0.0.1:8932`）和插件内 Cloudflare 临时 / 固定 Token 隧道。统一入口转发 `/healthz`、`/mcp`、`/shots/*.png` 以及 OAuth 2.1 发现 / 授权端点（`/.well-known/oauth-*`、`/authorize`、`/register`、`/token`）；`/mcp` 与 `/shots` 必须带访问密钥或 OAuth 令牌。OAuth 授权页需要输入一个已绑定存在文件夹的访问密钥，签发的 OAuth 令牌沿用该密钥的目录与 worktree 权限；根页面与内部 API 不对外。没有可用访问密钥时拒绝启动远程访问。插件不负责下载 cloudflared，只探测已填路径和系统 PATH，并提供两个一键复制的引导提示词（Windows 安装包 / Docker 容器，均为不含本机信息的通用模板）。
 - **会话管理**：子代理会话直接出现在 DSH 会话列表与工作区下，侧边栏行尾有 Code MCP 图标和状态提示；打开即可看到完整对话，支持续聊、取消、排队和重启后恢复。
-- **设置页卡片**：插件管理 → Code MCP，可编辑基础配置、DSH 子代理模型配置、远程访问配置、启停/重启服务、新增/编辑/删除 key、绑定多个目录、查看子代理与日志。密钥列表默认只显示末四位，点击密钥旁的复制图标可按需从同源接口复制完整密钥。
+- **设置页卡片**：插件管理 → Code MCP，可编辑基础配置、全局子代理开关、DSH 子代理模型配置、远程访问配置、启停/重启服务、新增/编辑/删除 key、绑定多个目录、选择接收直接用户反馈的调度主代理会话、查看子代理与日志。密钥列表默认只显示末四位，点击密钥旁的复制图标可按需从同源接口复制完整密钥。
 
 ## Cloudflare 隧道与引导提示词
 
@@ -95,8 +97,10 @@ Content-Type: application/json
 ```
 
 - 面板内部模型目录接口（同源会话访问）：`GET /api/code-mcp/models`、`?provider=<id>`、`?provider=<id>&model=<id>`。
+- 面板内部调度会话接口（同源会话访问）：`POST /api/code-mcp/sessions`，请求体 `{ "paths": ["<绝对路径>"], "allowWorktrees": true }`，返回该范围内可选的 DSH 主会话摘要；非 JSON 响应（如旧后端返回的 404 纯文本）会在设置页显示为带 HTTP 状态的可读错误。
 
 - `spawn_agent` / `followup_task` 等返回的 `agent_id` / `run_id` 与 `wait_agent`、`get_runs` 兼容；最终回复取 DSH 会话对应轮次的最后一条 `assistant/message`。
+- `tool_call_feedback`：仅供 dot / GPT 主会话或总监直接向用户反馈（消息经当前 key 的 DSH 调度主代理用户会话投递）；内部子代理不要调用，改用自身的父代理通知机制。
 
 ## 开发与验证
 

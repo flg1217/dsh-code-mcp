@@ -69,6 +69,10 @@ window.__ModuleLoader__.load({
       '.dshCM_agentName{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--dsw-alias-label-primary)}',
       '.dshCM_logs{margin:6px 0 0;max-height:180px;overflow:auto;white-space:pre-wrap;word-break:break-all;font-size:11px;line-height:1.45;background:var(--dsw-alias-bg-layer-3);border:1px solid var(--dsw-alias-border-l2);border-radius:8px;padding:8px}',
       '.dshCM_wide{width:min(620px,100%)}',
+      '.dshCM_modalFooter{display:flex;align-items:center;flex-wrap:wrap;gap:10px 12px;width:100%;min-width:0}',
+      '.dshCM_modalActions{display:flex;align-items:center;gap:8px;flex:0 0 auto;flex-wrap:nowrap}',
+      '.dshCM_modalActions>*{flex:0 0 auto;white-space:nowrap}',
+      '.dshCM_modalNote{flex:1 1 14rem;min-width:0;overflow-wrap:anywhere}',
       '.dshCM_mark{display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;flex:none;color:var(--dsw-alias-label-tertiary);position:relative}',
       '.dshCM_mark[data-state="running"]{color:var(--dsw-alias-brand-primary,#4b7bec)}',
       '.dshCM_markDot{position:absolute;right:0;bottom:1px;width:5px;height:5px;border-radius:50%;background:#39a56b}',
@@ -101,11 +105,23 @@ window.__ModuleLoader__.load({
       copy: async (text) => {
         try { await navigator.clipboard.writeText(text); return true } catch { return false }
       },
+      jsonResponse: async (res, label) => {
+        const text = await res.text()
+        try {
+          return JSON.parse(text)
+        } catch {
+          const clean = text.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim()
+          const preview = clean.length > 120 ? clean.slice(0, 117) + '…' : clean
+          const detail = preview ? `：${preview}` : ''
+          throw new Error(`${label}接口返回了非 JSON 响应（HTTP ${res.status}）${detail}；可能是 DSH 插件后端尚未重载或接口暂不可用`)
+        }
+      },
     }
 
     const SCALARS = [
       { key: 'enabled', type: 'bool' },
       { key: 'autoStart', type: 'bool' },
+      { key: 'subagentEnabled', type: 'bool' },
       { key: 'host', type: 'string' },
       { key: 'port', type: 'number' },
       { key: 'pythonPath', type: 'string' },
@@ -125,6 +141,7 @@ window.__ModuleLoader__.load({
       return {
         enabled: src.enabled !== false,
         autoStart: src.autoStart !== false,
+        subagentEnabled: src.subagentEnabled !== false,
         host: typeof src.host === 'string' && src.host ? src.host : '127.0.0.1',
         port: String(src.port ?? 8932),
         pythonPath: S.value(src.pythonPath),
@@ -193,6 +210,12 @@ window.__ModuleLoader__.load({
       const [token, setToken] = react.useState('')
       const [pathsText, setPathsText] = react.useState('')
       const [allowWorktrees, setAllowWorktrees] = react.useState(true)
+      const [schedulerSessionId, setSchedulerSessionId] = react.useState('')
+      const [sessions, setSessions] = react.useState([])
+      const [sessionsLoading, setSessionsLoading] = react.useState(false)
+      const [sessionsError, setSessionsError] = react.useState('')
+      const [sessionQuery, setSessionQuery] = react.useState('')
+      const [sessionsReload, setSessionsReload] = react.useState(0)
       const [generated, setGenerated] = react.useState(false)
       const [note, setNote] = react.useState('')
       react.useEffect(() => {
@@ -201,16 +224,69 @@ window.__ModuleLoader__.load({
         setToken('')
         setPathsText((initial?.paths ?? []).join('\n'))
         setAllowWorktrees(initial?.allowWorktrees !== false)
+        setSchedulerSessionId(initial?.schedulerSessionId ?? '')
+        setSessions([])
+        setSessionsLoading(true)
+        setSessionsError('')
+        setSessionQuery('')
         setGenerated(false)
         setNote('')
       }, [open, initial])
+
+      react.useEffect(() => {
+        if (!open) return undefined
+        const paths = pathsText.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+        let cancelled = false
+        setSessionsLoading(true)
+        setSessionsError('')
+        const timer = setTimeout(() => {
+          void (async () => {
+            try {
+              const res = await fetch('/api/code-mcp/sessions', {
+                method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ paths, allowWorktrees }),
+              })
+              const data = await S.jsonResponse(res, '会话列表')
+              if (cancelled) return
+              if (!data.ok) {
+                const message = data.error || ('HTTP ' + res.status)
+                setSessions([])
+                setSchedulerSessionId('')
+                setSessionsError(message)
+                setNote('DSH 会话列表加载失败，已清空调度主代理选择：' + message)
+                return
+              }
+              setSessions(Array.isArray(data.sessions) ? data.sessions : [])
+              setNote(prev => prev.startsWith('DSH 会话列表加载失败') || prev.startsWith('原选择的 DSH 调度主代理会话') ? '' : prev)
+            } catch (error) {
+              if (cancelled) return
+              const message = error instanceof Error ? error.message : String(error)
+              setSessions([])
+              setSchedulerSessionId('')
+              setSessionsError(message)
+              setNote('DSH 会话列表加载失败，已清空调度主代理选择：' + message)
+            } finally {
+              if (!cancelled) setSessionsLoading(false)
+            }
+          })()
+        }, 250)
+        return () => { cancelled = true; clearTimeout(timer) }
+      }, [open, pathsText, allowWorktrees, sessionsReload])
+
+      react.useEffect(() => {
+        if (!open || sessionsLoading || sessionsError !== '' || schedulerSessionId === '') return
+        if (!sessions.some(item => item.sessionId === schedulerSessionId)) {
+          setSchedulerSessionId('')
+          setNote('原选择的 DSH 调度主代理会话不在当前密钥的目录范围内，已清空，请重新选择')
+        }
+      }, [open, sessions, sessionsLoading, sessionsError, schedulerSessionId])
 
       const generate = () => {
         setToken(S.randomToken())
         setGenerated(true)
         setNote('已生成新密钥，保存后才会生效；请先复制保存。')
       }
-      const submit = () => {
+      const submit = async () => {
         const trimmedName = name.trim()
         const paths = pathsText.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
         if (trimmedName === '') { setNote('请填写密钥名称'); return }
@@ -218,16 +294,53 @@ window.__ModuleLoader__.load({
         if (mode === 'new' && token.trim() === '') { setNote('请填写或生成访问密钥'); return }
         const nonAbsolute = paths.filter(p => !S.looksAbsolute(p))
         if (nonAbsolute.length > 0) { setNote('请使用绝对路径（或 ~ / %VAR% 开头）：' + nonAbsolute[0]); return }
-        onSave({ name: trimmedName, token: token.trim(), paths, allowWorktrees })
+        const schedulerId = schedulerSessionId.trim()
+        if (schedulerId !== '') {
+          if (sessionsLoading) { setNote('正在加载 DSH 会话列表，请稍候'); return }
+          if (sessionsError !== '') { setNote('会话列表加载失败，无法校验已选会话，请重试或清空选择'); return }
+          if (!sessions.some(item => item.sessionId === schedulerId)) {
+            setNote('已选 DSH 调度主代理会话不在当前密钥的目录范围内，请重新选择')
+            return
+          }
+          try {
+            const res = await fetch('/api/code-mcp/sessions', {
+              method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ paths, allowWorktrees }),
+            })
+            const data = await S.jsonResponse(res, '会话列表')
+            if (!data.ok) { setNote('保存前校验会话列表失败：' + (data.error || ('HTTP ' + res.status))); return }
+            const latest = Array.isArray(data.sessions) ? data.sessions : []
+            setSessions(latest)
+            if (!latest.some(item => item.sessionId === schedulerId)) {
+              setSchedulerSessionId('')
+              setNote('已选 DSH 调度主代理会话已不在当前目录范围内，已清空，请重新选择后再保存')
+              return
+            }
+          } catch (error) {
+            setNote('保存前校验会话列表失败：' + (error instanceof Error ? error.message : String(error)))
+            return
+          }
+        }
+        onSave({ name: trimmedName, token: token.trim(), paths, allowWorktrees, schedulerSessionId: schedulerId })
       }
+
+      const sessionSearch = sessionQuery.trim().toLowerCase()
+      const matchingSessions = sessions.filter(item => sessionSearch === ''
+        || String(item.title || '').toLowerCase().includes(sessionSearch)
+        || String(item.sessionId || '').toLowerCase().includes(sessionSearch))
+      const selectedSession = sessions.find(item => item.sessionId === schedulerSessionId)
+      const sessionChoices = selectedSession !== undefined && !matchingSessions.some(item => item.sessionId === selectedSession.sessionId)
+        ? [selectedSession, ...matchingSessions] : matchingSessions
 
       return h(Modal, {
         open, onClose, title: mode === 'new' ? '新增 Code MCP 密钥' : '编辑 Code MCP 密钥',
         closeLabel: '关闭', className: 'dshCM_wide',
-        footer: h(react.Fragment, null,
-          h(Button, { size: 'md', onClick: submit }, '保存'),
-          h(Button, { size: 'md', variant: 'ghost', onClick: onClose }, '取消'),
-          h('span', { className: 'dshCM_hint', role: 'status' }, note),
+        footer: h('div', { className: 'dshCM_modalFooter' },
+          h('div', { className: 'dshCM_modalActions' },
+            h(Button, { size: 'md', onClick: () => { void submit() } }, '保存'),
+            h(Button, { size: 'md', variant: 'ghost', onClick: onClose }, '取消'),
+          ),
+          h('span', { className: 'dshCM_hint dshCM_modalNote', role: 'status' }, note),
         ),
       }, h('div', { style: { display: 'flex', flexDirection: 'column', gap: 10 } },
         h('div', { className: 'dshCM_field' },
@@ -259,7 +372,30 @@ window.__ModuleLoader__.load({
             h('input', { type: 'checkbox', checked: allowWorktrees, onChange: e => setAllowWorktrees(e.target.checked) }),
             h('span', { className: 'dshCM_hint' }, '允许访问同级的 Git worktree（默认勾选）'),
           ),
-          h('p', { className: 'dshCM_hint' }, '勾选后，会自动允许访问每个绑定目录同父目录下命名形如「<目录名>_*」且包含 .git 的 Git worktree；取消勾选则只允许上面列出的目录。'),
+          h('p', { className: 'dshCM_hint' }, '勾选后，会自动允许访问每个绑定目录同父目录下按规范命名（<目录名>_<Name>）且 .git 引用有效的 linked Git worktree；取消勾选则只允许上面列出的目录。'),
+        ),
+        h('div', { className: 'dshCM_field' },
+          h('div', { className: 'dshCM_fieldHead' },
+            h('label', { className: 'dshCM_label', htmlFor: 'dshCM_keyScheduler' }, 'DSH 调度主代理会话（直接向用户反馈的接收会话，可选）'),
+            h(Button, { size: 'sm', variant: 'ghost', disabled: sessionsLoading, onClick: () => setSessionsReload(value => value + 1) }, sessionsLoading ? '加载中…' : '刷新会话'),
+          ),
+          h('input', {
+            className: 'dshCM_input', value: sessionQuery, placeholder: '搜索会话名称或 SessionId', 'aria-label': '搜索 DSH 会话',
+            spellCheck: false, disabled: sessions.length === 0, onChange: e => setSessionQuery(e.target.value),
+          }),
+          h('select', {
+            id: 'dshCM_keyScheduler', className: 'dshCM_input', value: schedulerSessionId,
+            onChange: e => setSchedulerSessionId(e.target.value),
+          },
+            h('option', { value: '' }, sessionsLoading ? '正在加载会话…' : '不指定（没有主代理在接收）'),
+            sessionChoices.map(item => h('option', { key: item.sessionId, value: item.sessionId },
+              String(item.title || '未命名会话') + (item.running ? ' · 运行中' : '') + ' · ' + String(item.sessionId).slice(0, 8))),
+          ),
+          h('p', { className: 'dshCM_hint' }, sessionsLoading
+            ? '正在按当前密钥目录加载 DSH 会话列表…'
+            : sessionsError ? 'DSH 会话列表加载失败：' + sessionsError
+              : sessions.length === 0 ? '当前密钥目录范围内没有可选会话；调整目录或同级 Git worktree 选项后会自动重新加载。'
+                : '仅列出工作目录位于该密钥允许目录（含已允许的同级 Git worktree）内的 DSH 会话，选择结果保存为 DSH SessionId。tool_call_feedback 用于让 dot / GPT 主会话或总监直接向用户反馈进度、结果、问题或需确认事项，消息经这里选择的用户会话投递；留空时调用会返回「没有主代理在接收」。内部子代理不要调用该工具，改用自身内置的父代理通知机制，由总监汇总后再反馈用户。'),
         ),
       ))
     }
@@ -309,7 +445,7 @@ window.__ModuleLoader__.load({
       const loadStatus = react.useCallback(async () => {
         try {
           const res = await fetch('/api/code-mcp/status', { credentials: 'same-origin' })
-          const data = await res.json()
+          const data = await S.jsonResponse(res, '服务状态')
           if (data.status) { setStatus(data.status); setStatusError('') }
           else setStatusError(data.error || ('HTTP ' + res.status))
         } catch (error) {
@@ -326,7 +462,7 @@ window.__ModuleLoader__.load({
         setProviderCatalog(prev => ({ ...prev, loading: true }))
         try {
           const res = await fetch('/api/code-mcp/models', { credentials: 'same-origin' })
-          const data = await res.json()
+          const data = await S.jsonResponse(res, '模型目录')
           if (data.ok) setProviderCatalog({ providers: Array.isArray(data.providers) ? data.providers : [], default: data.default ?? null, error: '', loading: false })
           else setProviderCatalog(prev => ({ ...prev, error: data.error || ('HTTP ' + res.status), loading: false }))
         } catch (error) {
@@ -346,7 +482,7 @@ window.__ModuleLoader__.load({
         void (async () => {
           try {
             const res = await fetch('/api/code-mcp/models?provider=' + encodeURIComponent(provider), { credentials: 'same-origin' })
-            const data = await res.json()
+            const data = await S.jsonResponse(res, '模型目录')
             if (cancelled) return
             if (!data.ok) { setModelOptions([]); setModelError(data.error || ('HTTP ' + res.status)); return }
             const models = Array.isArray(data.models) ? data.models : []
@@ -379,7 +515,7 @@ window.__ModuleLoader__.load({
         void (async () => {
           try {
             const res = await fetch('/api/code-mcp/models?provider=' + encodeURIComponent(provider) + '&model=' + encodeURIComponent(model), { credentials: 'same-origin' })
-            const data = await res.json()
+            const data = await S.jsonResponse(res, '模型目录')
             if (cancelled) return
             if (!data.ok) { setEffortOptions([]); setEffortDefault(null); setEffortError(data.error || ('HTTP ' + res.status)); return }
             const efforts = Array.isArray(data.efforts) ? data.efforts : []
@@ -407,7 +543,7 @@ window.__ModuleLoader__.load({
             method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json' },
             body: JSON.stringify({ action }),
           })
-          const data = await res.json()
+          const data = await S.jsonResponse(res, '服务控制')
           if (data.status) setStatus(data.status)
           if (!data.ok) setNote(data.error || ('操作失败 HTTP ' + res.status))
           else setNote(action === 'stop' ? '服务已停止' : '操作完成')
@@ -432,6 +568,7 @@ window.__ModuleLoader__.load({
         if (remoteEnabled && remotePort === port) { setNote('远程访问端口不能与本地 MCP 端口相同'); return }
         const normalized = {
           ...draft, port, host: draft.host.trim() || '127.0.0.1',
+          subagentEnabled: draft.subagentEnabled !== false,
           subagentProvider: provider, subagentModel: model,
           subagentReasoningEffort: provider !== '' && model !== '' ? draft.subagentReasoningEffort.trim() : '',
           remotePort, remoteLanEnabled: draft.remoteLanEnabled === true,
@@ -493,7 +630,11 @@ window.__ModuleLoader__.load({
       const saveKey = react.useCallback(async (payload) => {
         try {
           if (modal?.mode === 'new') {
-            const entry = { id: S.randomId(), name: payload.name, token: payload.token, hint: payload.token.slice(-4), paths: payload.paths, allowWorktrees: payload.allowWorktrees !== false }
+            const entry = {
+              id: S.randomId(), name: payload.name, token: payload.token, hint: payload.token.slice(-4), paths: payload.paths,
+              allowWorktrees: payload.allowWorktrees !== false,
+              schedulerSessionId: payload.schedulerSessionId || '',
+            }
             await scope.mutate([{ op: 'set', path: ['keys', String(keys.length)], value: entry }])
           } else if (modal?.mode === 'edit') {
             const idx = String(modal.index)
@@ -501,6 +642,7 @@ window.__ModuleLoader__.load({
               { op: 'set', path: ['keys', idx, 'name'], value: payload.name },
               { op: 'set', path: ['keys', idx, 'paths'], value: payload.paths },
               { op: 'set', path: ['keys', idx, 'allowWorktrees'], value: payload.allowWorktrees !== false },
+              { op: 'set', path: ['keys', idx, 'schedulerSessionId'], value: payload.schedulerSessionId || '' },
             ]
             if (payload.token !== '') {
               ops.push({ op: 'set', path: ['keys', idx, 'token'], value: payload.token })
@@ -522,7 +664,7 @@ window.__ModuleLoader__.load({
           const id = typeof key.id === 'string' && key.id.trim() !== '' ? key.id.trim() : 'key-' + (index + 1)
           const params = new URLSearchParams({ id, index: String(index) })
           const res = await fetch('/api/code-mcp/key?' + params.toString(), { credentials: 'same-origin' })
-          const data = await res.json()
+          const data = await S.jsonResponse(res, '密钥')
           if (!data.ok || typeof data.token !== 'string' || data.token === '') {
             setNote(data.error || ('读取密钥失败 HTTP ' + res.status))
             return
@@ -602,18 +744,20 @@ window.__ModuleLoader__.load({
         ),
 
         h('section', { className: 'dshCM_section', 'aria-label': '服务与模型' },
-          sectionHead('服务与模型', '配置本地监听和新建子代理使用的模型。',
+          sectionHead('服务与模型', '配置本地监听、全局子代理开关和新建子代理使用的模型。',
             h(Button, { size: 'sm', onClick: saveScalars, disabled: busy !== '' }, busy === 'save' ? '保存中…' : '保存配置'),
           ),
           h('div', { className: 'dshCM_grid' },
             h('label', { className: 'dshCM_hint' }, '启用插件', h('select', { className: 'dshCM_input', value: draft.enabled ? 'on' : 'off', onChange: e => setDraft({ ...draft, enabled: e.target.value === 'on' }) }, h('option', { value: 'on' }, '启用'), h('option', { value: 'off' }, '禁用'))),
             h('label', { className: 'dshCM_hint' }, '自动启动', h('select', { className: 'dshCM_input', value: draft.autoStart ? 'on' : 'off', onChange: e => setDraft({ ...draft, autoStart: e.target.value === 'on' }) }, h('option', { value: 'on' }, '是'), h('option', { value: 'off' }, '否'))),
+            h('label', { className: 'dshCM_hint' }, '子代理功能（全局开关）', h('select', { className: 'dshCM_input', value: draft.subagentEnabled ? 'on' : 'off', onChange: e => setDraft({ ...draft, subagentEnabled: e.target.value === 'on' }) }, h('option', { value: 'on' }, '启用'), h('option', { value: 'off' }, '禁用'))),
             h('label', { className: 'dshCM_hint' }, '监听地址', h('input', { className: 'dshCM_input', value: draft.host, onChange: e => setDraft({ ...draft, host: e.target.value }), placeholder: '127.0.0.1' })),
             h('label', { className: 'dshCM_hint' }, '端口', h('input', { className: 'dshCM_input', value: draft.port, inputMode: 'numeric', onChange: e => setDraft({ ...draft, port: e.target.value }), placeholder: '8932' })),
             h('label', { className: 'dshCM_hint' }, 'Python 路径（可选）', h('input', { className: 'dshCM_input', value: draft.pythonPath, onChange: e => setDraft({ ...draft, pythonPath: e.target.value }), placeholder: '留空自动探测' })),
             h('label', { className: 'dshCM_hint' }, '状态目录（可选）', h('input', { className: 'dshCM_input', value: draft.stateDir, onChange: e => setDraft({ ...draft, stateDir: e.target.value }), placeholder: '~/.dsh/code-mcp' })),
             h('label', { className: 'dshCM_hint' }, '扩展命令配置（可选）', h('input', { className: 'dshCM_input', value: draft.commandConfigPath, onChange: e => setDraft({ ...draft, commandConfigPath: e.target.value }), placeholder: '<状态目录>/commands.json' })),
           ),
+          h('p', { className: 'dshCM_hint' }, '全局禁用子代理后，所有密钥调用子代理相关工具都会直接返回「已全局禁用子代理功能」错误；已在运行的子代理不强制中断，文件工具、get_current_session_info 与直接向用户反馈的 tool_call_feedback 仍可用。'),
           h('details', { className: 'dshCM_details' },
             h('summary', null, '子代理模型与推理强度'),
             h('div', { className: 'dshCM_grid' },
@@ -679,6 +823,7 @@ window.__ModuleLoader__.load({
               h('span', { className: 'dshCM_badge' }, k.hint ? ('密钥 …' + k.hint) : '密钥已配置'),
               Array.isArray(k.paths) && k.paths.length > 0 ? null : h('span', { className: 'dshCM_badge dshCM_err' }, '未绑定文件夹 · 不可用'),
               Array.isArray(k.paths) && k.paths.length > 0 ? h('span', { className: 'dshCM_badge' }, k.allowWorktrees === false ? '仅列出的目录' : '含同级 worktree') : null,
+              k.schedulerSessionId ? h('span', { className: 'dshCM_badge' }, '用户反馈会话已配置') : null,
               h(Button, {
                 size: 'sm', variant: 'ghost', title: '复制密钥', 'aria-label': '复制密钥',
                 onClick: () => { void copyKeySecret(k, index) },
@@ -687,6 +832,7 @@ window.__ModuleLoader__.load({
               h(Button, { size: 'sm', variant: 'ghost', onClick: () => deleteKey(index) }, '删除'),
             ),
             h('ul', { className: 'dshCM_paths' }, (Array.isArray(k.paths) ? k.paths : []).map((p, i) => h('li', { className: 'dshCM_path', key: i }, p))),
+            h('p', { className: 'dshCM_hint' }, k.schedulerSessionId ? '直接向用户反馈的 DSH 调度主代理会话：' + k.schedulerSessionId : '未配置直接向用户反馈的接收会话：调用 tool_call_feedback 会返回「没有主代理在接收」'),
           )),
         ),
 

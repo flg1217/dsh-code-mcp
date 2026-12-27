@@ -3,6 +3,7 @@
  * GET  /api/code-mcp/status   -> runtime health, key/agent counts, log tails
  * POST /api/code-mcp/action   -> { action: 'start' | 'stop' | 'restart' }
  * GET  /api/code-mcp/key      -> copy one saved key token (same-origin only)
+ * POST /api/code-mcp/sessions -> list DSH sessions inside the candidate key's allowed directories
  *
  * Trust fencing mirrors the official /api gateway (Host allow-list + same-origin
  * browser markers); these routes are not an authentication boundary.
@@ -13,6 +14,11 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { ModelCatalog } from './model-catalog.js'
 import type { CodeMcpServiceManager } from './service-manager.js'
 import type { ResolvedConfig } from './config.js'
+import type { SchedulerSessionSummary } from './dsh-agent-bridge.js'
+
+export interface SchedulerSessionLister {
+  listSchedulerSessions(paths: readonly string[], allowWorktrees: boolean): Promise<SchedulerSessionSummary[]>
+}
 
 interface WebStartupFace {
   trustedHosts?: readonly string[]
@@ -91,6 +97,7 @@ export function registerCodeMcpRoutes(
   manager: CodeMcpServiceManager,
   modelCatalog?: ModelCatalog,
   readConfig?: () => ResolvedConfig,
+  schedulerSessions?: SchedulerSessionLister,
 ): () => void {
   const injectable = ctx as unknown as {
     inject?: (deps: string[], fn: (injected: Context) => void) => () => void
@@ -174,16 +181,34 @@ export function registerCodeMcpRoutes(
       sendJson(res, 200, { ok: true, token: key.token })
     }
 
+    const handleSessions = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+      if ((req.method ?? 'GET') !== 'POST') return sendJson(res, 405, { ok: false, error: 'POST only' })
+      if (!isTrustedApiRequest(req, trustedHosts)) return sendJson(res, 403, { ok: false, error: 'untrusted request' })
+      if (schedulerSessions === undefined) return sendJson(res, 200, { ok: false, error: 'DSH 会话列表服务尚未就绪' })
+      try {
+        const body = await readJsonBody(req)
+        if (!Array.isArray(body.paths) || !body.paths.every((item): item is string => typeof item === 'string')) {
+          return sendJson(res, 400, { ok: false, error: 'paths 必须是字符串数组' })
+        }
+        const sessions = await schedulerSessions.listSchedulerSessions(body.paths, body.allowWorktrees !== false)
+        sendJson(res, 200, { ok: true, sessions })
+      } catch (error) {
+        sendJson(res, 200, { ok: false, error: error instanceof Error ? error.message : String(error) })
+      }
+    }
+
     injected.effect(() => {
       const disposeStatus = register({ kind: 'exact', path: '/api/code-mcp/status', handler: (req, res) => { void handleStatus(req, res) } })
       const disposeAction = register({ kind: 'exact', path: '/api/code-mcp/action', handler: (req, res) => { void handleAction(req, res) } })
       const disposeModels = register({ kind: 'exact', path: '/api/code-mcp/models', handler: (req, res) => { void handleModels(req, res) } })
       const disposeKey = register({ kind: 'exact', path: '/api/code-mcp/key', handler: (req, res) => { handleKey(req, res) } })
+      const disposeSessions = register({ kind: 'exact', path: '/api/code-mcp/sessions', handler: (req, res) => { void handleSessions(req, res) } })
       return () => {
         disposeStatus()
         disposeAction()
         disposeModels()
         disposeKey()
+        disposeSessions()
       }
     }, 'dsh-code-mcp: web routes')
   })

@@ -16,6 +16,7 @@ export interface McpKeyInput {
     hint?: string;
     paths?: string[];
     allowWorktrees?: boolean;
+    schedulerSessionId?: string;
 }
 export interface RemoteTestServiceInput {
     name?: string;
@@ -34,6 +35,7 @@ export interface ConfigInput {
     remoteTestProxyPort?: number;
     enabled?: boolean;
     autoStart?: boolean;
+    subagentEnabled?: boolean;
     host?: string;
     port?: number;
     publicBase?: string;
@@ -56,6 +58,7 @@ export interface Config {
     remoteTestProxyPort: Volatile<number>;
     enabled: Volatile<boolean>;
     autoStart: Volatile<boolean>;
+    subagentEnabled: Volatile<boolean>;
     host: Volatile<string>;
     port: Volatile<number>;
     publicBase: Volatile<string>;
@@ -81,12 +84,14 @@ export interface ResolvedKey {
     hint: string;
     paths: string[];
     allowWorktrees: boolean;
+    schedulerSessionId: string;
 }
 export interface ResolvedConfig {
     remoteTestServices: RemoteTestServiceResolved[];
     remoteTestProxyPort: number;
     enabled: boolean;
     autoStart: boolean;
+    subagentEnabled: boolean;
     host: string;
     port: number;
     publicBase: string;
@@ -111,8 +116,12 @@ export interface RootEntry {
     name: string;
     path: string;
 }
-/** Same-parent `<boundDirName>_*` Git worktrees, matching the legacy code-mcp convention. */
+/** Same-parent normative `<boundDirName>_<Name>` linked Git worktrees only. */
 export declare function discoverWorktrees(path: string): string[];
+/** Directories a key may access for DSH sessions: its bound folders plus allowed sibling Git worktrees. */
+export declare function allowedSessionRoots(paths: readonly string[], allowWorktrees: boolean): string[];
+/** True when the DSH session cwd is inside one of the allowed roots (or the root itself). */
+export declare function isPathInAllowedRoots(cwd: string | undefined, roots: readonly string[]): boolean;
 /** Mirrors runtime/plugin_config.py's deterministic root alias assignment. */
 export declare function buildRootEntries(config: ResolvedConfig): {
     baseRoot: string;

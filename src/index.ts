@@ -21,7 +21,7 @@ export const name = 'code-mcp'
 export { CODE_MCP_NAMESPACE, Config, readConfig } from './config.js'
 export type { Config as CodeMcpConfig, ConfigInput, McpKeyInput, ResolvedConfig, ResolvedKey } from './config.js'
 export { DshAgentBridge } from './dsh-agent-bridge.js'
-export type { AgentSummary, DshBridgeInfo } from './dsh-agent-bridge.js'
+export type { AgentSummary, DshBridgeInfo, SchedulerSessionSummary } from './dsh-agent-bridge.js'
 export { ModelCatalog } from './model-catalog.js'
 export { RemoteAccessManager, listLanAddresses } from './remote-access.js'
 export type { LanAddress, RemoteStatus, TunnelStatus } from './remote-access.js'
@@ -42,6 +42,7 @@ export function apply(ctx: Context, config: Config): void {
   const manager = new CodeMcpServiceManager(ctx, read, {
     ensureStarted: () => agentBridge.ensureStarted(),
     summaries: () => agentBridge.agentSummaries(),
+    validateKeySchedulerSession: key => agentBridge.validateKeySchedulerSession(key),
   }, () => remoteManager.getStatus())
   let debounce: NodeJS.Timeout | undefined
 
@@ -70,7 +71,7 @@ export function apply(ctx: Context, config: Config): void {
     if (ns === CODE_MCP_NAMESPACE) scheduleSync()
   })
 
-  ctx.effect(() => registerCodeMcpRoutes(ctx, manager, modelCatalog, read), 'code-mcp: routes')
+  ctx.effect(() => registerCodeMcpRoutes(ctx, manager, modelCatalog, read, agentBridge), 'code-mcp: routes')
 
   ctx.inject(['llm', 'agentDefaultModel'], (child) => {
     child.effect(() => {
@@ -79,7 +80,7 @@ export function apply(ctx: Context, config: Config): void {
     }, 'code-mcp: model catalog')
   })
 
-  ctx.inject(['sessionController', 'agents', 'sessions', 'workspaceRegistry', 'sessionTitle', 'llm', 'permissionPresets'], (child) => {
+  ctx.inject(['sessionController', 'sessionQuery', 'agents', 'sessions', 'workspaceRegistry', 'sessionTitle', 'llm', 'permissionPresets'], (child) => {
     child.effect(() => {
       agentBridge.setScope(child)
       return () => agentBridge.clearScope(child)
